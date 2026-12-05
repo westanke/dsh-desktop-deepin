@@ -653,14 +653,13 @@ npm start                # 启动
 
 ### 打包
 
-三个平台各自打包、各自发布，互不依赖：
+GitHub 和 AtomGit 各自打包；Gitee 不单独构建，由 AtomGit 发布后同步：
 
 | workflow | 平台 | 触发 | 作用 |
 |---|---|---|---|
 | `.github/workflows/ci.yml` | GitHub | push main / PR | 跑测试 + scan-leaks |
 | `.github/workflows/package-linux.yml` | GitHub | 打 `v*` tag / 手动 | 打 deb，只挂 GitHub Release |
-| `.gitcode/workflows/package-atomgit.yml` | AtomGit | 打 `v*` tag / 手动 | **从源码独立打 deb，只发 AtomGit Release** |
-| `tools/sync-gitee-release.mjs` | 手动 | 需要 `GITEE_TOKEN` | 把已发布的 deb 同步到 Gitee |
+| `.gitcode/workflows/package-atomgit.yml` | AtomGit | 打 `v*` tag / 手动 | **从源码独立打 deb，发 AtomGit Release，再从该 Release 同步 Gitee** |
 
 AtomGit 打包入口和 CI 共用同一个脚本，本地也能完整复现：
 
@@ -669,8 +668,15 @@ bash tools/package-atomgit.sh 0.2.24          # amd64 + arm64 都打，先跑单
 bash tools/package-atomgit.sh --skip-tests    # 只打包，跳过测试
 ```
 
-AtomGit 流水线不会把产物同步到 Gitee；Gitee 需要发版时，单独配置
-`GITEE_TOKEN` 后运行 `node tools/sync-gitee-release.mjs`。
+AtomGit 发布完成后，流水线会从 **AtomGit Release 的附件**下载两个 deb，再上传到
+Gitee；不使用本地 `release/`，也不需要在本地手动上传。仓库需配置 `GITEE_TOKEN`
+（projects 权限）；未配置时 Gitee 同步只告警，不影响 AtomGit Release。
+
+本地调试同步逻辑时可以显式指定本地源：
+
+```sh
+SOURCE=local GITEE_TOKEN=... node tools/sync-gitee-release.mjs
+```
 
 手动触发打包（或在 Actions 页面点 Run workflow）：
 

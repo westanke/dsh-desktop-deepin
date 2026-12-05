@@ -10,9 +10,9 @@ All notable changes to this project are documented here. The format follows
 
 - **AtomGit 使用独立打包流水线**
   `.gitcode/workflows/package-atomgit.yml` 从源码在 AtomGit runner 上打
-  amd64/arm64 两个 deb，只发布到 AtomGit Release；不再复用 GitHub 产物，
-  也不再把 Gitee 同步塞进同一条流水线。新增 `tools/package-atomgit.sh`
-  作为 CI 与本地共用的打包入口。
+  amd64/arm64 两个 deb，发布到 AtomGit Release 后，再从该 Release 的附件
+  下载并同步到 Gitee；不再复用 GitHub 产物，也不需要本地手动上传。
+  新增 `tools/package-atomgit.sh` 作为 CI 与本地共用的打包入口。
 
 ## [0.2.24] — 2026-12-05
 

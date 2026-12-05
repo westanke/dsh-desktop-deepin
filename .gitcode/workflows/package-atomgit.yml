@@ -72,7 +72,7 @@ jobs:
 
   release:
     name: Publish AtomGit release
-    if: ${{ startsWith(atomgit.ref, 'refs/tags/v') }}
+    if: ${{ startsWith(atomgit.ref, 'refs/tags/v') || startsWith(atomgit.ref, 'v') }}
     needs: [package]
     runs-on: [ubuntu-latest, x64, small]
     steps:
@@ -87,9 +87,17 @@ jobs:
 
       - name: Publish release and upload debs
         # ATOMGIT_TOKEN / ATOMGIT_API_URL / ATOMGIT_REPOSITORY / ATOMGIT_REF_NAME
-        # 由 AtomGit runner 注入；只发 AtomGit，不碰 Gitee。
+        # 由 AtomGit runner 注入；先发 AtomGit，下一步再从 AtomGit 同步 Gitee。
         env:
           RELEASE_DIR: release
           RELEASE_BODY: |
             Linux deb（amd64 + arm64），由 AtomGit Actions 从源码独立构建。
         run: node tools/atomgit-release.mjs
+
+      - name: Sync the AtomGit debs to Gitee
+        # 从刚发布的 AtomGit Release 下载附件，再上传到 Gitee；不使用本地
+        # release/ 目录，也不在本地手动跑上传。GITEE_TOKEN 缺失时脚本只告警
+        # 并 exit 0，不影响 AtomGit Release。
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: node tools/sync-gitee-release.mjs
