@@ -176,8 +176,10 @@ ensure_pnpm() {
 # dsh-im 的 npm 包名是 scoped 的 @xmanrui/dsh-im。
 # dsh-remote-bridge 自 0.2.18 起取代 dsh-pocket-relay：两者都做远程访问，
 # 但前者是本项目自研并持续维护的那一个（用户侧已计划卸载 pocket-relay）。
+# dsh-armory 取代 dsh-mcp-panel：MCP 面板只是它的一部分，它还统一管理
+# 技能、专家和插件；旧用户机器上的 dsh-mcp-panel 不再补装，也不主动卸载。
 # 安装命令：dsh plugin --profile web add <包名>（--profile 是必填全局选项）。
-PLUGINS=("@xmanrui/dsh-im" dsh-remote-bridge dsh-mcp-panel dshmarket)
+PLUGINS=("@xmanrui/dsh-im" dsh-remote-bridge dsh-armory dshmarket)
 
 # 已装清单（一次查询，循环里查子串）。
 # 语序实测：`dsh plugin --profile web ...` 正确（--profile 跟在 plugin 后）；
@@ -223,7 +225,7 @@ fi
 
 say ""
 say "════════════════════════════════════════════════════════════════════════════════════════════════════════════"
-say " 默认插件安装（dsh-im / remote-bridge / mcp-panel / market）"
+say " 默认插件安装（dsh-im / remote-bridge / armory / market）"
 say "══════════════════════════════════════════════════════════════════════════════════════════════════════════"
 
 fail=0

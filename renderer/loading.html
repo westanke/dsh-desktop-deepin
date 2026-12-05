@@ -25,6 +25,19 @@
     button:hover { background: rgba(255,255,255,.14); }
     button.primary { background: #2f6fe4; border-color: #2f6fe4; }
     button[disabled] { opacity: .5; cursor: default; }
+
+    .update { margin-top: 18px; padding-top: 18px; border-top: 1px solid rgba(255,255,255,.12); }
+    .update[hidden] { display: none; }
+    .update-kicker { font-size: 12px; letter-spacing: .08em; color: #7ea6ff; }
+    .update-title { font-size: 20px; font-weight: 600; margin-top: 4px; }
+    .update-current { font-size: 12px; opacity: .55; margin-top: 2px; }
+    .update-notes { max-height: 220px; overflow: auto; white-space: pre-wrap;
+      margin: 14px 0 0; padding: 12px 14px; border-radius: 8px;
+      background: rgba(0,0,0,.22); border: 1px solid rgba(255,255,255,.08);
+      font: 12px/1.55 ui-monospace, "SFMono-Regular", Consolas, monospace; opacity: .9; }
+    .update-status { min-height: 1.4em; font-size: 12px; opacity: .72; margin: 10px 0 0; }
+    .update-status.error { color: #e06c75; opacity: 1; }
+    .update-actions .primary { min-width: 104px; }
   </style>
 </head>
 <body>
@@ -33,10 +46,22 @@
     <div class="stage"><span class="dot"></span><span id="stage-text">正在准备启动…</span></div>
     <div class="elapsed" id="elapsed"></div>
     <p class="hint" id="hint">内核尚未就绪，请稍候…</p>
-    <div class="actions">
+    <div class="actions" id="startup-actions">
       <button class="primary" type="button" id="retry">重试</button>
       <button type="button" id="quit">退出</button>
     </div>
+
+    <section class="update" id="update" hidden>
+      <div class="update-kicker">发现新版本</div>
+      <div class="update-title" id="update-version"></div>
+      <div class="update-current" id="update-current"></div>
+      <pre class="update-notes" id="update-notes"></pre>
+      <div class="actions update-actions">
+        <button class="primary" type="button" id="update-now">立即更新</button>
+        <button type="button" id="update-skip">跳过此版本</button>
+      </div>
+      <p class="update-status" id="update-status"></p>
+    </section>
   </main>
   <script>
     (function () {
@@ -46,6 +71,14 @@
       var hint = document.getElementById('hint')
       var retryBtn = document.getElementById('retry')
       var quitBtn = document.getElementById('quit')
+      var startupActions = document.getElementById('startup-actions')
+      var updatePanel = document.getElementById('update')
+      var updateVersion = document.getElementById('update-version')
+      var updateCurrent = document.getElementById('update-current')
+      var updateNotes = document.getElementById('update-notes')
+      var updateStatus = document.getElementById('update-status')
+      var updateNow = document.getElementById('update-now')
+      var updateSkip = document.getElementById('update-skip')
 
       // The shell pushes the initial start time via `window.__dshShellInit(startedAt)`;
       // before that arrives the counter simply counts from page load.
@@ -80,19 +113,84 @@
         if (isErr) hint.style.color = '#e06c75'
       }
 
+      function setStatus(text, isError) {
+        if (!updateStatus) return
+        updateStatus.textContent = text || ''
+        updateStatus.className = isError ? 'update-status error' : 'update-status'
+      }
+      function formatBytes(n) {
+        if (!n || n < 1024) return n ? n + ' B' : ''
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
+        return (n / 1024 / 1024).toFixed(1) + ' MB'
+      }
+      function setUpdateButtons(disabled, skipLabel, skipDisabled) {
+        if (updateNow) updateNow.disabled = disabled
+        if (updateSkip) {
+          updateSkip.disabled = skipDisabled === true
+          updateSkip.textContent = skipLabel || '跳过此版本'
+        }
+      }
+
+      window.__dshUpdateOffer = function (data) {
+        if (!updatePanel || !data) return
+        updatePanel.hidden = false
+        if (startupActions) startupActions.hidden = true
+        if (updateVersion) updateVersion.textContent = 'v' + String(data.version || '')
+        if (updateCurrent) updateCurrent.textContent = data.currentVersion
+          ? '当前版本 v' + String(data.currentVersion)
+          : ''
+        if (updateNotes) updateNotes.textContent = data.notes
+          || '本次发布未附带更新说明，可在发布页面查看。'
+        setUpdateButtons(false, '跳过此版本', false)
+        setStatus('', false)
+        updatePanel.scrollIntoView({ block: 'nearest' })
+      }
+
+      window.__dshUpdateProgress = function (data) {
+        if (!updatePanel) return
+        var percent = data && typeof data.percent === 'number' ? Math.max(0, Math.min(100, data.percent)) : 0
+        var received = data && data.received ? formatBytes(data.received) : ''
+        var total = data && data.total ? formatBytes(data.total) : ''
+        setUpdateButtons(true, '跳过此版本', true)
+        setStatus('正在下载更新包… ' + percent + '%' + (total ? '（' + received + ' / ' + total + '）' : ''), false)
+      }
+
+      window.__dshUpdateInstalling = function () {
+        setUpdateButtons(true, '跳过此版本', true)
+        setStatus('下载完成，正在打开系统安装界面…', false)
+      }
+
+      window.__dshUpdateFailed = function (message) {
+        setUpdateButtons(true, '继续启动', false)
+        if (updateNow) updateNow.hidden = true
+        setStatus(String(message || '更新失败'), true)
+      }
+
+      window.__dshUpdateClose = function () {
+        if (updatePanel) updatePanel.hidden = true
+        if (startupActions) startupActions.hidden = false
+      }
+
+      function chooseUpdate(choice) {
+        var bridge = window.dshUpdate
+        if (bridge && typeof bridge[choice] === 'function') bridge[choice]()
+      }
+      if (updateNow) updateNow.addEventListener('click', function () { chooseUpdate('accept') })
+      if (updateSkip) updateSkip.addEventListener('click', function () { chooseUpdate('skip') })
+
       elapsed()
       setInterval(elapsed, 1000)
 
       retryBtn.addEventListener('click', function () {
         retryBtn.disabled = true
         hint.textContent = '正在重试…'
-        var bridge = window.dshShell && window.dshShell.invoke
-        if (bridge) bridge('restart-kernel')
+        var bridge = window.dshUpdate
+        if (bridge && typeof bridge.restart === 'function') bridge.restart()
         else hint.textContent = '重试不可用，请手动重启应用。'
       })
       quitBtn.addEventListener('click', function () {
-        var bridge = window.dshShell && window.dshShell.invoke
-        if (bridge) bridge('quit')
+        var bridge = window.dshUpdate
+        if (bridge && typeof bridge.quit === 'function') bridge.quit()
       })
     })()
   </script>

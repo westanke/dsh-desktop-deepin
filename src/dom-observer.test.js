@@ -81,6 +81,9 @@ function buildDom(spec) {
       __class: node.class ?? '',
       children,
       childNodes: children,
+      get childElementCount() {
+        return children.filter((child) => child.nodeType === 1).length
+      },
       parentElement: null,
       parentNode: null,
       get isConnected() {
@@ -103,6 +106,7 @@ function buildDom(spec) {
        * @param {string} name
        * @returns {string | null}
        */
+      /** @param {string} name */
       getAttribute(name) {
         return Object.prototype.hasOwnProperty.call(element.__attrs, name)
           ? element.__attrs[name]
@@ -134,6 +138,17 @@ function buildDom(spec) {
         let out = node.text ?? ''
         for (const child of children) out += child.textContent ?? ''
         return out
+      },
+      /**
+       * Native elements answer selector queries over their descendants. The
+       * platform sign-in detector uses this on added subtrees, so the fake
+       * DOM has to answer it too.
+       *
+       * @param {string} _selector
+       * @returns {any[]}
+       */
+      querySelectorAll(_selector) {
+        return collectElements(element, [])
       },
     }
 
@@ -262,10 +277,15 @@ function runObserver(spec) {
   const { document, stats, root, createTextNode } = buildDom(spec)
   /** @type {boolean[]} */
   const reported = []
+  /** @type {string[]} */
+  const openedLogins = []
   /** @type {any[]} */
   const observers = []
   const sandbox = {
     document,
+    // The page has these globals; the fake DOM needs them for the platform
+    // sign-in link, which is resolved against `document.baseURI`.
+    URL,
     NodeFilter: { SHOW_TEXT: 4 },
     MutationObserver: class {
       /** @param {(records: any[]) => void} callback */
@@ -280,6 +300,10 @@ function runObserver(spec) {
     clearInterval: () => {},
     window: {
       __DSH_SHELL_OBSERVER__: undefined,
+      /** @param {string} url */
+      __dshOpenPlatformLogin: (url) => {
+        openedLogins.push(url)
+      },
       shell: {
         /** @param {boolean} value */
         setBusy: (value) => {
@@ -293,6 +317,7 @@ function runObserver(spec) {
   vm.runInContext(OBSERVER_SOURCE, sandbox)
   return {
     reported,
+    openedLogins,
     stats,
     root,
     createTextNode,
@@ -363,6 +388,13 @@ describe('OBSERVER_SOURCE', () => {
 
   it('is idempotent, because it is injected on every load', () => {
     assert.ok(OBSERVER_SOURCE.includes('window.__DSH_SHELL_OBSERVER__'))
+  })
+
+  it('recognises the platform authorize link instead of opening every link', () => {
+    // The account plugin's desktop branch leaves the browser to the shell.
+    assert.ok(OBSERVER_SOURCE.includes('__dshOpenPlatformLogin'))
+    assert.ok(OBSERVER_SOURCE.includes('AUTHORIZE_PATTERN'))
+    assert.ok(OBSERVER_SOURCE.includes('deepseek'))
   })
 
   it('reports the current state once on load', () => {
@@ -508,5 +540,148 @@ describe('the observer tracks the busy text incrementally', () => {
     const queries = stats.querySelectorCalls - queriesBefore
     assert.ok(queries <= 8, `expected at most 8 selector queries, saw ${queries}`)
     assert.equal(stats.treeWalkerCalls, walksBefore)
+  })
+})
+
+describe('the observer opens the platform sign-in page', () => {
+  const AUTHORIZE = 'https://platform.deepseek.com/dsh/authorize?authorize_id=abc123'
+
+  it('opens an authorize link that is already on the page', () => {
+    const { openedLogins } = runObserver([
+      { tag: 'A', attrs: { href: AUTHORIZE } },
+    ])
+    assert.deepEqual(openedLogins, [AUTHORIZE])
+  })
+
+  it('does not open ordinary links', () => {
+    const { openedLogins } = runObserver([
+      { tag: 'A', attrs: { href: 'https://platform.deepseek.com/pricing' } },
+      { tag: 'A', attrs: { href: 'https://example.com/dsh/authorize' } },
+    ])
+    assert.deepEqual(openedLogins, [])
+  })
+
+  it('opens a link that arrives later through a mutation', () => {
+    const { openedLogins, root, mutate } = runObserver([
+      { tag: 'DIV', text: 'ready' },
+    ])
+    /** @type {any} */
+    const link = {
+      nodeType: 1,
+      tagName: 'A',
+      __attrs: { href: AUTHORIZE },
+      children: [],
+      childNodes: [],
+      get isConnected() {
+        return true
+      },
+      /** @param {string} name */
+      getAttribute(name) {
+        return this.__attrs[name] ?? null
+      },
+      querySelectorAll() {
+        return []
+      },
+    }
+    root.appendChild(link)
+    mutate([{ type: 'childList', addedNodes: [link], removedNodes: [] }])
+    assert.deepEqual(openedLogins, [AUTHORIZE])
+  })
+
+  it('opens a link nested in a container added in one mutation', () => {
+    const { openedLogins, root, mutate } = runObserver([
+      { tag: 'DIV', text: 'ready' },
+    ])
+    /** @type {any} */
+    const link = {
+      nodeType: 1,
+      tagName: 'A',
+      __attrs: { href: AUTHORIZE },
+      children: [],
+      childNodes: [],
+      childElementCount: 0,
+      get isConnected() {
+        return true
+      },
+      /** @param {string} name */
+      getAttribute(name) {
+        return this.__attrs[name] ?? null
+      },
+      querySelectorAll() {
+        return []
+      },
+    }
+    /** @type {any} */
+    const container = {
+      nodeType: 1,
+      tagName: 'DIV',
+      __attrs: {},
+      children: [link],
+      childNodes: [link],
+      get childElementCount() {
+        return 1
+      },
+      get isConnected() {
+        return true
+      },
+      getAttribute() {
+        return null
+      },
+      querySelectorAll() {
+        return [link]
+      },
+    }
+    link.parentElement = container
+    root.appendChild(container)
+    mutate([{ type: 'childList', addedNodes: [container], removedNodes: [] }])
+    assert.deepEqual(openedLogins, [AUTHORIZE])
+  })
+
+  it('opens the same authorize URL once, even when two places render it', () => {
+    const { openedLogins, root, mutate } = runObserver([
+      { tag: 'A', attrs: { href: AUTHORIZE } },
+    ])
+    /** @type {any} */
+    const second = {
+      nodeType: 1,
+      tagName: 'A',
+      __attrs: { href: AUTHORIZE },
+      children: [],
+      childNodes: [],
+      get isConnected() {
+        return true
+      },
+      /** @param {string} name */
+      getAttribute(name) {
+        return this.__attrs[name] ?? null
+      },
+      querySelectorAll() {
+        return []
+      },
+    }
+    root.appendChild(second)
+    mutate([{ type: 'childList', addedNodes: [second], removedNodes: [] }])
+    assert.deepEqual(openedLogins, [AUTHORIZE])
+  })
+
+  it('opens a link whose href is filled in after insertion', () => {
+    const { openedLogins, mutate } = runObserver([
+      { tag: 'DIV', text: 'ready' },
+    ])
+    /** @type {any} */
+    const link = {
+      nodeType: 1,
+      tagName: 'A',
+      __attrs: { href: AUTHORIZE },
+      /** @param {string} name */
+      getAttribute(name) {
+        return this.__attrs[name] ?? null
+      },
+      querySelectorAll() {
+        return []
+      },
+    }
+    mutate([{ type: 'attributes', target: link }])
+    assert.deepEqual(openedLogins, [AUTHORIZE])
   })
 })

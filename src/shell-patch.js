@@ -39,11 +39,47 @@
  * @param {boolean} [options.useBrowseDirectoryPicker] - replace the auto-selected
  *   directory picker with the non-native one. The native picker crashes on Windows in the
  *   current kernel preview; this is a temporary workaround, not a preference.
+ * @param {boolean} [options.enableSidebarBrowser] - re-enable the sidebar browser tab.
+ *   The web bundle disables it for browser tabs without a desktop shell; this shell has
+ *   the native `<webview>` lease bridge, so the tab should be available.
+ * @param {number} [options.documentPreviewPageLines] - override the workspace-files
+ *   page size. The preview client never sends a limit, so this is the only way to keep
+ *   a large Markdown/code file from being parsed and highlighted in one 5000-line chunk.
  * @returns {PatchEntry[]}
  */
-export function buildShellPatch({ useBrowseDirectoryPicker = false } = {}) {
+export function buildShellPatch({
+  useBrowseDirectoryPicker = false,
+  enableSidebarBrowser = false,
+  documentPreviewPageLines,
+} = {}) {
   /** @type {PatchEntry[]} */
   const entries = []
+
+  if (enableSidebarBrowser) {
+    // The web bundle ships the tab but gates it on `profileContext.name === 'desktop'`.
+    // The shell intentionally runs the `web` profile, so it re-enables the tab here and
+    // supplies the native guest bridge through preload.
+    entries.push({
+      id: 'ui-sidebar-browser',
+      name: '@deepseek-ai/dsh-client-ui-sidebar-browser',
+      disabled: false,
+    })
+  }
+
+  if (documentPreviewPageLines !== undefined) {
+    if (!Number.isInteger(documentPreviewPageLines) || documentPreviewPageLines < 1) {
+      throw new RangeError('documentPreviewPageLines must be a positive integer')
+    }
+    // The document preview client reads pages without a `limit`, so the Host
+    // default (5000 lines) is what a preview gets. 1500 lines still leaves a
+    // full screen of content while cutting parse/highlight input ~3.3x. The
+    // preview already loads the next page when the user scrolls to the end.
+    entries.push({
+      id: 'workspace-files',
+      name: '@deepseek-ai/dsh-api-workspace-files',
+      config: { maxLines: documentPreviewPageLines },
+    })
+  }
 
   if (useBrowseDirectoryPicker) {
     // A row's `name` cannot be rewritten — supplying a different one makes the entry a

@@ -42,7 +42,7 @@ export async function waitForReady({
   isCurrent,
   probe,
   timeoutMs = 90_000,
-  intervalMs = 250,
+  intervalMs = 100,
   attemptTimeoutMs = 5_000,
   now = () => Date.now(),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

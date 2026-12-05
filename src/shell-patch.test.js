@@ -7,6 +7,26 @@ describe('buildShellPatch', () => {
     assert.deepEqual(buildShellPatch(), [])
   })
 
+  it('re-enables the native sidebar browser tab', () => {
+    const [entry] = buildShellPatch({ enableSidebarBrowser: true })
+    assert.equal(entry?.id, 'ui-sidebar-browser')
+    assert.equal(entry?.name, '@deepseek-ai/dsh-client-ui-sidebar-browser')
+    assert.equal(entry?.disabled, false)
+  })
+
+  it('caps the document-preview page size without touching the Host default file', () => {
+    const entries = buildShellPatch({ documentPreviewPageLines: 1500 })
+    const row = entries.find((entry) => entry.id === 'workspace-files')
+    assert.ok(row, 'a workspace-files row must be present')
+    assert.equal(row.name, '@deepseek-ai/dsh-api-workspace-files')
+    assert.equal(row.config?.maxLines, 1500)
+  })
+
+  it('rejects invalid document-preview page sizes', () => {
+    assert.throws(() => buildShellPatch({ documentPreviewPageLines: 0 }), RangeError)
+    assert.throws(() => buildShellPatch({ documentPreviewPageLines: 1.5 }), RangeError)
+  })
+
   it('swaps the directory picker by disabling and inserting, never by renaming', () => {
     const entries = buildShellPatch({ useBrowseDirectoryPicker: true })
 

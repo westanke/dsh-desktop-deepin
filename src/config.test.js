@@ -6,7 +6,10 @@ test('buildConfig: defaults win when nothing is provided', () => {
   const cfg = buildConfig()
   assert.equal(cfg.launcher.userDataDir, '~/.local/share/dsh-desktop/data-shell')
   assert.equal(cfg.kernel.homeSubdir, '~/.dsh')
-  assert.equal(cfg.updates.owner, 'citrusli2026')
+  assert.equal(cfg.updates.owner, 'westanke')
+  assert.equal(cfg.updates.provider, 'auto')
+  assert.equal(cfg.updates.startupCheck, true)
+  assert.equal(cfg.updates.giteeRepo, 'dsh-desktop-deepin')
 })
 
 test('buildConfig: shipped overrides defaults', () => {
@@ -25,6 +28,24 @@ test('buildConfig: user overrides shipped (multi-user layering)', () => {
   assert.equal(cfg.kernel.homeSubdir, '/home/alice/.dsh')
   // keys only in shipped remain
   assert.equal(cfg.launcher.electron, '/opt/electron')
+})
+
+test('buildConfig: migrates the old electron-updater updates block', () => {
+  const cfg = buildConfig({}, {
+    updates: { enabled: false, provider: 'github', owner: 'westanke', repo: 'dsh-desktop-deepin' },
+  })
+  assert.equal(cfg.updates.enabled, true)
+  assert.equal(cfg.updates.provider, 'auto')
+  assert.equal(cfg.updates.giteeRepo, 'dsh-desktop-deepin')
+  assert.equal(cfg.updates.startupCheck, true)
+})
+
+test('buildConfig: an explicit new-shape disable is preserved', () => {
+  const cfg = buildConfig({}, {
+    updates: { enabled: false, giteeRepo: 'dsh-desktop-deepin', startupCheck: false },
+  })
+  assert.equal(cfg.updates.enabled, false)
+  assert.equal(cfg.updates.startupCheck, false)
 })
 
 test('buildConfig: user only, partial keys keep defaults', () => {

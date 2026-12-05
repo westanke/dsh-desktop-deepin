@@ -33,11 +33,19 @@ import { buildAppMenuTemplate } from './app-menu.js'
 import { buildShellPatch, serialisePatch } from './shell-patch.js'
 import { writeConfigFile } from './config-file.js'
 import { denyUnexpectedPermissions } from './permissions.js'
+import { DesktopBrowserGuests } from './browser-guests.js'
+import { formatDeviceInfo, readDeviceInfo } from './device-info.js'
+import { hasStoredApiKey } from './onboarding.js'
+import { fetchLatestKernelVersion, kernelUpdateNotice, readKernelVersion } from './kernel-version.js'
+import { discoverAppUpdate } from './app-update-feed.js'
+import { downloadAppUpdate, launchDebInstaller } from './app-update-download.js'
+import { createStartupUpdateGate } from './startup-update.js'
 import { writeCrashReport } from './diagnostics.js'
 import { reportFatal } from './fatal-recovery.js'
 import { BackgroundNotice } from './background-notice.js'
 import { resolveThemeSource, themeBridgeScript } from './theme-bridge.js'
-import { IDLE_UPDATE_STATE, isUpdateBusy, updateStatusLine } from './update-state.js'
+import { isPlatformLoginUrl, platformLoginUrl } from './platform-login.js'
+import { isUpdateBusy, updateStatusLine } from './update-state.js'
 import { createUpdateSchedule, resolveUpdateScheduleConfig } from './update-schedule.js'
 import { captureWindowState, fitWindowState } from './window-state.js'
 import { resolveBindings, shortcutDeliveryMode, validateBindings } from './shortcuts.js'
@@ -59,6 +67,7 @@ import {
 import { rename } from 'node:fs/promises'
 import { readFile, writeFile } from 'node:fs/promises'
 import { ShellTray, trayIconPath, trayTemplateIconPath } from './tray.js'
+import { DOCUMENT_PREVIEW_CSS } from './document-preview-css.js'
 import { OBSERVER_SOURCE } from './dom-observer.js'
 import { authenticateWebHost, installShellProtocol, kernelTicket, registerShellScheme, rewriteWebSocketHeaders, ROUTES as SCHEME_ROUTES, SCHEME } from './shell-protocol.js'
 
@@ -158,6 +167,9 @@ let systemKernelMode = false
 let startupBeganAt = 0
 /** @type {BrowserWindow | null} */
 let mainWindow = null
+
+/** @type {ReturnType<typeof createStartupUpdateGate> | null} */
+let startupUpdateGate = null
 /**
  * Live state shared by the `dsh-app` protocol handler and the WebSocket header
  * hook: the kernel's plain origin, and the browser ticket its entry handshake
@@ -1102,7 +1114,11 @@ async function startKernel() {
   if (useBrowse) {
     console.log('directory picker: no zenity/kdialog on PATH, using browse mode')
   }
-  const patchEntries = buildShellPatch({ useBrowseDirectoryPicker: useBrowse })
+  const patchEntries = buildShellPatch({
+    useBrowseDirectoryPicker: useBrowse,
+    enableSidebarBrowser: true,
+    documentPreviewPageLines: 1500,
+  })
   /** @type {string[]} */
   const patchFiles = []
   if (patchEntries.length > 0) {
@@ -1611,6 +1627,12 @@ function createWindow() {
     autoHideMenuBar: true,
     webPreferences: {
       ...SECURE_WEB_PREFERENCES,
+      // The sidebar browser's desktop branch attaches native `<webview>`
+      // guests. This is the one window that may do so; `browser-guests.js`
+      // then validates every attachment against a main-issued lease and the
+      // guest session is locked down separately. Guest webviews cannot nest
+      // (`will-attach-webview` is denied on the guest itself).
+      webviewTag: true,
       // Absolute path required by Electron — a relative preload silently fails
       // to attach (and the renderer is then unable to call `shell.notify`).
       // `here` is the directory of this `main.js` script, so the same path
@@ -1649,8 +1671,15 @@ function createWindow() {
   // The page in this window is the kernel's web UI — whatever it and its
   // plugins render — not shell code. It has no reason to ask the OS for a
   // camera, microphone, clipboard or notification, and Electron would prompt
-  // for them by default.
-  denyUnexpectedPermissions(webContents.session)
+  // for them by default. Permissions are granted only to the top-level
+  // product document (`dsh-app://app`) or the kernel's own origin; a guest or
+  // embedded frame gets nothing, which is what the official shell does too.
+  denyUnexpectedPermissions(webContents.session, {
+    allowedOrigins: () => [
+      `${SCHEME.shell}://${SCHEME_ROUTES.kernel}`,
+      ...(origin === null ? [] : [origin]),
+    ],
+  })
 
   // Remember the geometry the user chose, so the next launch opens the way
   // they left it rather than at a fixed size.
@@ -1732,8 +1761,52 @@ function createWindow() {
     return { action: 'deny' }
   })
 
-  // A webview can carry its own webPreferences and would bypass every setting above.
-  webContents.on('will-attach-webview', (event) => event.preventDefault())
+  // Sidebar browser guests. A webview can carry its own webPreferences and
+  // would bypass every setting above, so attachment is only allowed for a
+  // main-issued lease whose partition matches; everything else is denied by
+  // `DesktopBrowserGuests`. The host URL is read through a closure because the
+  // kernel origin is not known when the window is created.
+  const browserGuests = new DesktopBrowserGuests(() => origin ?? undefined)
+  browserGuests.bind(window)
+
+  /** @param {unknown} sender */
+  const isMainWindowSender = (sender) => sender === webContents
+  ipcMain.handle('dsh-desktop:browser-acquire', (event, workspace) => {
+    if (!isMainWindowSender(event.sender)) throw new Error('desktop browser: untrusted sender')
+    return browserGuests.acquire(webContents, workspace)
+  })
+  ipcMain.handle('dsh-desktop:browser-release', async (event, lease) => {
+    if (!isMainWindowSender(event.sender)) throw new Error('desktop browser: untrusted sender')
+    await browserGuests.release(webContents, lease)
+  })
+  ipcMain.handle('dsh-desktop:device-info', (event) => {
+    if (!isMainWindowSender(event.sender)) throw new Error('desktop device info: untrusted sender')
+    return formatDeviceInfo(readDeviceInfo())
+  })
+  ipcMain.handle('dsh-desktop:onboarding-has-api-key', (event) => {
+    if (!isMainWindowSender(event.sender)) throw new Error('desktop onboarding: untrusted sender')
+    return hasStoredApiKey({ dshHome: dshHome === '' ? undefined : dshHome })
+  })
+  // The official shell widens its minimum window while the onboarding overlay is
+  // up, so the setup card is not squeezed. The page tells us when that overlay
+  // appears; the payload is a boolean and the sender is checked like every other
+  // product-document channel.
+  ipcMain.on('dsh-desktop:onboarding-active', (event, active) => {
+    if (!isMainWindowSender(event.sender) || typeof active !== 'boolean') return
+    if (mainWindow === null || mainWindow.isDestroyed()) return
+    mainWindow.setMinimumSize(active ? 960 : 800, 600)
+    if (active) {
+      const { width, height } = mainWindow.getBounds()
+      if (width < 960) mainWindow.setSize(960, height)
+    }
+  })
+  ipcMain.handle('dsh-desktop:locale-bootstrap', (event) => {
+    if (!isMainWindowSender(event.sender)) throw new Error('desktop locale: untrusted sender')
+    const languages = typeof app.getPreferredSystemLanguages === 'function'
+      ? app.getPreferredSystemLanguages()
+      : [app.getLocale()]
+    return { languages: languages.length > 0 ? languages : [app.getLocale()], preference: null }
+  })
 
   // Dual-channel: let the kernel's `ws://127.0.0.1` streaming surface reach
   // Chromium's dial-out even though the page lives under the `dsh-app` scheme.
@@ -1764,6 +1837,9 @@ function createWindow() {
   // observer is idempotent (guards itself on `window.__DSH_SHELL_OBSERVER__`),
   // so re-injection on SPA route changes is cheap.
   webContents.on('did-finish-load', () => {
+    void webContents.insertCSS(DOCUMENT_PREVIEW_CSS, { cssOrigin: 'user' }).catch((error) => {
+      console.error(`preview css inject failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
     void webContents.executeJavaScript(OBSERVER_SOURCE, true).catch((error) => {
       console.error(`observer inject failed: ${error instanceof Error ? error.message : String(error)}`)
     })
@@ -1969,6 +2045,147 @@ async function restartKernel() {
 }
 
 /**
+ * @param {Record<string, any>} updates
+ * @returns {{ provider: string; githubOwner: string; githubRepo: string; giteeOwner: string; giteeRepo: string }}
+ */
+function updateRepositoryOptions(updates) {
+  return {
+    provider: typeof updates.provider === 'string' ? updates.provider : 'auto',
+    githubOwner: typeof updates.owner === 'string' ? updates.owner : '',
+    githubRepo: typeof updates.repo === 'string' ? updates.repo : '',
+    giteeOwner: typeof updates.giteeOwner === 'string' ? updates.giteeOwner : '',
+    giteeRepo: typeof updates.giteeRepo === 'string' ? updates.giteeRepo : '',
+  }
+}
+
+/**
+ * Runs a snippet in the loading page, retrying while its script is still
+ * parsing. Returns false after `attempts` tries rather than throwing: a broken
+ * update panel must never be able to keep the shell from starting.
+ *
+ * @param {BrowserWindow} window
+ * @param {string} script - a complete expression returning a truthy value when applied
+ * @param {number} [attempts]
+ * @returns {Promise<boolean>}
+ */
+async function runInLoadingPage(window, script, attempts = 60) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (window.isDestroyed()) return false
+    try {
+      const applied = await window.webContents.executeJavaScript(script, true)
+      if (applied === true) return true
+    } catch {
+      // The document is still being created; retry until the deadline.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return false
+}
+
+/**
+ * Presents the startup update choice inside the loading document, so the first
+ * thing the user sees is the update, not the kernel's progress log.
+ *
+ * @param {BrowserWindow} window
+ * @returns {import('./startup-update.js').StartupUpdatePresenter}
+ */
+function startupUpdatePresenter(window) {
+  return {
+    async offer(update) {
+      const payload = JSON.stringify({
+        version: update.version,
+        currentVersion: app.getVersion(),
+        notes: update.notes,
+        pageUrl: update.pageUrl,
+      })
+      const applied = await runInLoadingPage(
+        window,
+        `(function(){ if (typeof window.__dshUpdateOffer !== 'function') return false; window.__dshUpdateOffer(${payload}); return true })()`,
+      )
+      if (!applied) throw new Error('启动页未能显示更新提示')
+    },
+    progress(percent, received, total) {
+      const payload = JSON.stringify({ percent, received, total })
+      void runInLoadingPage(
+        window,
+        `(function(){ if (typeof window.__dshUpdateProgress !== 'function') return false; window.__dshUpdateProgress(${payload}); return true })()`,
+        5,
+      ).catch(() => undefined)
+    },
+    installing() {
+      void runInLoadingPage(
+        window,
+        `(function(){ if (typeof window.__dshUpdateInstalling !== 'function') return false; window.__dshUpdateInstalling(); return true })()`,
+        5,
+      ).catch(() => undefined)
+    },
+    async failed(message) {
+      const payload = JSON.stringify(message)
+      await runInLoadingPage(
+        window,
+        `(function(){ if (typeof window.__dshUpdateFailed !== 'function') return false; window.__dshUpdateFailed(${payload}); return true })()`,
+        5,
+      )
+    },
+    close() {
+      void runInLoadingPage(
+        window,
+        `(function(){ if (typeof window.__dshUpdateClose !== 'function') return true; window.__dshUpdateClose(); return true })()`,
+        5,
+      ).catch(() => undefined)
+    },
+  }
+}
+
+/**
+ * Checks the release feed while the kernel starts and, when a newer `.deb` is
+ * available, offers it in the loading page. Resolves once the user skipped, the
+ * installer was launched, or the check failed — never blocks startup on a slow
+ * feed.
+ *
+ * @param {BrowserWindow} window
+ * @returns {Promise<{ status: 'none' | 'skipped' | 'installing' | 'failed'; error?: string }>}
+ */
+async function startStartupUpdate(window) {
+  const updates = getConfig().updates ?? {}
+  if (updates.enabled !== true || updates.startupCheck === false) return { status: 'none' }
+  // Source runs have no installed package to replace. The override exists so the
+  // panel can still be exercised during development without writing to the
+  // user's real installation.
+  if (!isInstalledLaunch() && process.env.DSH_DESKTOP_UPDATE_ALLOW_SOURCE !== '1') {
+    return { status: 'none' }
+  }
+  const checkTimeoutMs = Number(updates.startupCheckTimeoutMs)
+  const gate = createStartupUpdateGate({
+    check: async () => discoverAppUpdate({
+      ...updateRepositoryOptions(updates),
+      currentVersion: app.getVersion(),
+      arch: process.arch,
+      timeoutMs: Math.max(1_000, Number.isFinite(checkTimeoutMs) ? checkTimeoutMs : 2_500),
+    }),
+    download: async (update, onProgress) => {
+      const result = await downloadAppUpdate({
+        update,
+        destinationDir: join(app.getPath('userData'), 'updates'),
+        onProgress,
+      })
+      return result.path
+    },
+    install: async (path) => {
+      await launchDebInstaller(path, { openPath: (target) => shell.openPath(target) })
+    },
+    present: startupUpdatePresenter(window),
+    checkTimeoutMs: Number.isFinite(checkTimeoutMs) ? checkTimeoutMs : 2_500,
+  })
+  startupUpdateGate = gate
+  try {
+    return await gate.run()
+  } finally {
+    if (startupUpdateGate === gate) startupUpdateGate = null
+  }
+}
+
+/**
  * Checks for a newer shell release. In development there is nothing to fetch,
  * so it only reports that and does not error. The packaged path (⑤) wires
  * this to `electron-updater`.
@@ -1999,8 +2216,6 @@ async function checkForUpdates() {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     dialog.showErrorBox('Update check failed', message)
-  } finally {
-    publishUpdateState(IDLE_UPDATE_STATE)
   }
 }
 
@@ -2030,6 +2245,55 @@ function publishUpdateState(state) {
 }
 
 /**
+ * Tells the user when the kernel they are running is behind the latest
+ * published release.
+ *
+ * The shell deliberately does not pin a kernel version at runtime: a bundled
+ * kernel is what ships, but a system `dsh` newer than it is accepted as-is.
+ * Being behind is therefore worth a quiet notification, not a refusal to
+ * start. The check is best-effort, cached for a day, and notified once per
+ * published version so an offline machine or a slow registry cannot turn it
+ * into startup noise.
+ *
+ * @returns {Promise<void>}
+ */
+async function checkKernelVersionHint() {
+  if (!isInstalledLaunch()) return
+  try {
+    const { binPath } = resolveKernelPaths()
+    const installed = readKernelVersion(binPath)
+    if (installed === null) return
+
+    const cachePath = join(app.getPath('userData'), 'kernel-update-hint.json')
+    /** @type {{latest?: string, checkedAt?: number, notifiedVersion?: string}} */
+    let cache = {}
+    try {
+      cache = JSON.parse(await readFile(cachePath, 'utf8'))
+    } catch {
+      // No cache, or a corrupt one: both mean "check now".
+    }
+    const now = Date.now()
+    let latest = typeof cache.latest === 'string' ? cache.latest : null
+    if (latest === null || !(Number(cache.checkedAt) > now - 24 * 60 * 60 * 1000)) {
+      latest = await fetchLatestKernelVersion()
+      if (latest === null) return
+      await writeFile(cachePath, JSON.stringify({ latest, checkedAt: now }), 'utf8')
+    }
+
+    const notice = kernelUpdateNotice(installed, latest)
+    if (notice === null || cache.notifiedVersion === latest) return
+    tray?.notify(notice.title, notice.body)
+    await writeFile(
+      cachePath,
+      JSON.stringify({ latest, checkedAt: now, notifiedVersion: latest }),
+      'utf8',
+    )
+  } catch (error) {
+    console.warn(`kernel version check failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
  * Starts the background check.
  *
  * Only for an installed build: a source checkout has no update to fetch, and a
@@ -2045,7 +2309,7 @@ function startUpdateSchedule() {
     config: resolveUpdateScheduleConfig(process.env),
     check: async () => {
       const { checkForUpdatesAndNotify } = await import('./update.js')
-      await checkForUpdatesAndNotify()
+      await checkForUpdatesAndNotify({ interactive: false })
     },
     onSchedule: ({ failures }) => {
       if (failures > 0) console.warn(`update check failed ${String(failures)} time(s); backing off`)
@@ -2097,6 +2361,17 @@ if (!app.requestSingleInstanceLock()) {
       /** @param {string | null} origin */
       const setShellKernelOrigin = (origin) => { shellProtoState.kernelOrigin = origin }
 
+      // Start the kernel before the command migration and window creation.
+      // Neither step is a prerequisite for the kernel, and together they cost
+      // a few hundred milliseconds; overlapping them removes that wait from
+      // the critical path. Attach a rejection handler immediately so a fast
+      // failure cannot surface as an unhandled rejection while the window is
+      // still being built; the `await` below still reports the error.
+      const kernelStart = startKernel()
+      kernelStart.catch((error) => {
+        console.warn(`kernel startup failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+
       // Hand the kernel's command name back. Up to 0.2.18 the shell published
       // its own launcher as `dsh` — the same name the kernel CLI owns — so on
       // any machine where `~/.local/bin` precedes the Node bin directory the
@@ -2116,19 +2391,47 @@ if (!app.requestSingleInstanceLock()) {
         console.warn(`could not migrate the dsh command: ${error instanceof Error ? error.message : String(error)}`)
       }
 
-      // Show the window first, then start the kernel. The kernel takes seconds
-      // to become ready, and making the user stare at nothing for that whole
-      // time is a worse experience than a visible loading page that reports
-      // what is happening. The window is shown as soon as it can paint.
+      // Show the window while the kernel is already starting. The kernel takes
+      // seconds to become ready, and making the user stare at nothing for that
+      // whole time is a worse experience than a visible loading page that
+      // reports what is happening. The window is shown as soon as it can paint.
       const window_ = createWindow()
       mainWindow = window_.window
       window_.window.show()
 
-      // The loading page is already on screen; bring the kernel up and hand
-      // its endpoint to the window. Progress during startup reaches the page
-      // through the supervisor's `onState` callback, which swaps the loading
-      // page's stage text as the kernel moves through launch → waiting.
-      const { origin, token } = await startKernel()
+      // The update decision must be accepted as soon as the panel is visible,
+      // which can be before the kernel is ready and before the other IPC
+      // handlers below are registered. Keep this handler narrow: only the
+      // shell-owned loading document may answer, and only with the two actions
+      // the panel offers.
+      ipcMain.on('shell:update-decide', (event, choice) => {
+        if (mainWindow === null || event.sender !== mainWindow.webContents) return
+        if ((event.senderFrame?.url ?? '') !== LOADING_URL) return
+        if (choice === 'accept' || choice === 'skip') startupUpdateGate?.decide(choice)
+      })
+
+      // Check for an update while the kernel starts. The promise is awaited
+      // only after the kernel endpoint is known: a user who chooses to update
+      // gets the installer first, and the shell exits instead of loading a
+      // kernel that is about to be replaced.
+      const updateTask = startStartupUpdate(window_.window).catch((error) => {
+        console.warn(`startup update check failed: ${error instanceof Error ? error.message : String(error)}`)
+        return { status: /** @type {const} */ ('failed') }
+      })
+
+      // The loading page is already on screen; collect the kernel endpoint and
+      // hand it to the window. Progress during startup reaches the page through
+      // the supervisor's `onState` callback, which swaps the loading page's
+      // stage text as the kernel moves through launch → waiting.
+      const { origin, token } = await kernelStart
+      const updateResult = await updateTask
+      if (updateResult.status === 'installing') {
+        // The package installer is now the user's destination; leave the
+        // kernel boot path before swapping in a page that is about to be
+        // replaced. `app.quit()` still runs the normal kernel shutdown.
+        app.quit()
+        return
+      }
       await window_.setKernel(origin, token)
       // Publish the kernel endpoint to the protocol handler so the
       // `dsh-app://app/` route can forward once the kernel is up.
@@ -2148,6 +2451,7 @@ if (!app.requestSingleInstanceLock()) {
       // here rather than at import so a failure to reach the feed cannot delay
       // anything the user is waiting for.
       startUpdateSchedule()
+      void checkKernelVersionHint()
 
       // The IPC channel from the locked-down preload. The renderer can only
       // call `shell.notify`; everything else in the kernel web UI has no
@@ -2166,6 +2470,28 @@ if (!app.requestSingleInstanceLock()) {
         // An unrecognised value resolves to `system` rather than to a guess:
         // fighting the user's desktop setting is worse than following it.
         nativeTheme.themeSource = resolveThemeSource(payload?.source)
+      })
+
+      // The DeepSeek platform sign-in URL the account plugin rendered. In a
+      // desktop shell that plugin does not open a popup itself (its web
+      // fallback would, but it hands the redirect to the kernel's loopback
+      // origin and leaves the browser to the shell), so the renderer reports
+      // the authorize link it saw. Main re-validates it: the renderer is
+      // untrusted, and this is a request to hand a URL to the OS.
+      ipcMain.on('shell:open-platform-login', (event, value) => {
+        if (event.sender !== mainWindow?.webContents) {
+          console.warn('platform login: ignored request from a non-main window')
+          return
+        }
+        if (!isPlatformLoginUrl(value)) {
+          console.warn('platform login: refused a URL that is not a DeepSeek authorize page')
+          return
+        }
+        const target = platformLoginUrl(value, nativeTheme.shouldUseDarkColors)
+        console.log('platform login: opening the browser to complete sign-in')
+        void shell.openExternal(target).catch((error) => {
+          console.error(`platform login: could not open the browser: ${error instanceof Error ? error.message : String(error)}`)
+        })
       })
 
       // The preload reporting that it ran. DevTools says only "Unable to load

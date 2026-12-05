@@ -58,17 +58,25 @@
     "_comment_rechargeUrl": "充值页地址。点托盘里的余额/充值行会用浏览器打开它。"
   },
   "updates": {
-    "_comment": "更新段：本壳以 deb 形式发布，升级方式是下载新 deb 后 sudo apt install 重装，不走自动更新，所以 enabled 默认 false。下面 provider/owner/repo 仅为 electron-updater 的结构保留（代码要求这几个键存在）；enabled 改 true 且打包版装有 electron-updater 时才会真的去查对应 GitHub Releases。",
-    "enabled": false,
-    "_comment_enabled": "自动更新总开关。false 时托盘/菜单的「检查更新」只提示 deb 重装升级方式，不会发起网络请求。",
-    "provider": "github",
-    "_comment_provider": "更新源类型，对应 electron-updater 的 provider。",
+    "_comment": "更新段：启动页和菜单通过 GitHub/Gitee Releases 检查新版本，下载对应架构的 deb 并交给系统安装器。enabled=false 可完全关闭。",
+    "enabled": true,
+    "_comment_enabled": "自动更新总开关。false 时启动页不检查，菜单也只提示当前版本。",
+    "provider": "auto",
+    "_comment_provider": "更新源：auto=同时查 GitHub 和 Gitee 取最高版本；github；gitee。",
     "owner": "westanke",
-    "_comment_owner": "GitHub 仓库 owner。仅 enabled=true 时才会被用到；默认已改成本仓库，避免去查别人的发布源。",
+    "_comment_owner": "GitHub owner。",
     "repo": "dsh-desktop-deepin",
-    "_comment_repo": "GitHub 仓库名。仅 enabled=true 时才会被用到。",
+    "_comment_repo": "GitHub 仓库名。",
+    "giteeOwner": "westanke",
+    "_comment_giteeOwner": "Gitee owner。",
+    "giteeRepo": "dsh-desktop-deepin",
+    "_comment_giteeRepo": "Gitee 仓库名。",
     "autoDownload": false,
-    "_comment_autoDownload": "检测到更新是否自动下载。false 表示只提示、不自动拉。"
+    "_comment_autoDownload": "保留字段，当前由用户在更新提示里确认后才下载。",
+    "startupCheck": true,
+    "_comment_startupCheck": "启动时在加载页检查更新，发现新版本时先让用户选择是否更新。",
+    "startupCheckTimeoutMs": 2500,
+    "_comment_startupCheckTimeoutMs": "启动检查的超时（毫秒）。超时或网络失败会静默继续启动。"
   },
   "_comment_homeSubdir": "DSH_HOME 的位置，也就是「默认那一家」。相对路径会拼在 launcher.userDataDir 之下；绝对路径则直接使用。壳还能登记更多 Home 并在托盘里切换（清单在 userData/dsh-homes.json），启动优先级是 命令行 --dsh-home > 环境变量 DSH_HOME > 上次记住的选择 > 这里的值。详见 README 的《多个内核 Home（可选切换）》。"
 }

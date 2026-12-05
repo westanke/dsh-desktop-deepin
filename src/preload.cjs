@@ -4,12 +4,26 @@
  * Everything else in the window runs in the kernel-served web UI, which is
  * untrusted by design (see `window-policy.js`). The preload is locked down
  * (`sandbox: true`, `contextIsolation: true`, no `nodeIntegration`) and exposes
- * exactly two methods via `contextBridge`:
+ * a deliberately small surface via `contextBridge`:
  *
- *   `notify(title, body)` — fire a desktop notification through the OS shell.
- *   `onShown(handler)`     — invoke `handler()` whenever the window is unhidden
- *                            from the tray, so the renderer can resume any work
- *                            it was pausing.
+ *   `shell.notify(title, body)` — fire a desktop notification through the OS shell.
+ *   `shell.onShown(handler)`     — invoke `handler()` whenever the window is
+ *                                  unhidden from the tray, so the renderer can
+ *                                  resume any work it was pausing.
+ *   `dshDesktop`                 — desktop product API on the `dsh-app://app`
+ *                                  document only: `protocolVersion`, the native
+ *                                  Sidebar `browser` lease calls, and a
+ *                                  `deviceInfo()` feedback string. Other main
+ *                                  frames get the bare `{ protocolVersion: 1 }`
+ *                                  marker.
+ *   `dshOnboarding.hasApiKey()`  — whether a model credential already exists;
+ *   `dshOnboarding.setActive()`  — whether onboarding is on screen, so main can
+ *                                  widen the minimum window (never returns the
+ *                                  credential itself).
+ *   `__DSH_LOCALE__`             — read the shell's native languages so the
+ *                                  kernel can start in the right locale.
+ *   `__dshOpenPlatformLogin(url)` — ask main to open a validated DeepSeek
+ *                                  authorize URL in the user's browser.
  *
  * That is the entire surface. A larger surface is the failure mode this preload
  * exists to prevent: every new export is another piece of the kernel's web UI
@@ -91,6 +105,151 @@ ipcRendererApi.send('shell:preload-probe', {
 contextBridgeApi.exposeInMainWorld('__dshSetTheme', (/** @type {unknown} */ value) => {
   try {
     ipcRendererApi.send('shell:theme', { source: value === null || value === undefined ? null : String(value) })
+  } catch {
+    // intentionally empty
+  }
+})
+
+// Sidebar browser guests.
+//
+// The kernel's sidebar-browser plugin only uses native `<webview>` guests when
+// `dshDesktop.protocolVersion === 1`; otherwise it falls back to an iframe,
+// which is subject to the destination site's X-Frame-Options/CSP and loses all
+// tab state whenever the sidebar is unmounted. These calls are lease-scoped:
+// main validates the workspace, hands back an opaque lease plus the partition
+// the guest must use, and the plugin attaches a webview whose `src` carries
+// that lease. No URL, partition or path comes from the page.
+const browserListeners = new Map()
+ipcRendererApi.on('dsh-desktop:browser-open-requested', (/** @type {unknown} */ _event, /** @type {any} */ request) => {
+  if (request === null || typeof request !== 'object') return
+  if (typeof request.lease !== 'string' || typeof request.url !== 'string') return
+  const callbacks = browserListeners.get(request.lease)
+  if (callbacks === undefined) return
+  for (const callback of [...callbacks]) {
+    try { callback(request.url) } catch { /* ignore renderer errors */ }
+  }
+})
+
+const browserBridge = Object.freeze({
+  /**
+   * @param {string} workspace
+   * @returns {Promise<{lease: string, partition: string}>}
+   */
+  acquire(workspace) {
+    if (typeof workspace !== 'string' || workspace === '') {
+      return Promise.reject(new TypeError('desktop browser: a workspace identity is required'))
+    }
+    return ipcRendererApi.invoke('dsh-desktop:browser-acquire', workspace)
+  },
+  /**
+   * @param {string} lease
+   * @returns {Promise<void>}
+   */
+  async release(lease) {
+    if (typeof lease !== 'string') return
+    try {
+      await ipcRendererApi.invoke('dsh-desktop:browser-release', lease)
+    } finally {
+      // A released lease can never deliver another open request; dropping its
+      // listener set here also covers a tab that unmounts without unsubscribing.
+      browserListeners.delete(lease)
+    }
+  },
+  /**
+   * @param {string} lease
+   * @param {(url: string) => void} listener
+   * @returns {() => void} unsubscribe
+   */
+  onOpenRequested(lease, listener) {
+    if (typeof lease !== 'string' || typeof listener !== 'function') return () => {}
+    let callbacks = browserListeners.get(lease)
+    if (callbacks === undefined) {
+      callbacks = new Set()
+      browserListeners.set(lease, callbacks)
+    }
+    callbacks.add(listener)
+    return () => {
+      callbacks.delete(listener)
+      if (callbacks.size === 0 && browserListeners.get(lease) === callbacks) browserListeners.delete(lease)
+    }
+  },
+})
+
+// Marks the page as running inside a desktop shell.
+//
+// The kernel's account plugin decides *how* to sign in from the presence of
+// this global: without it, it treats the page as a web build, tries to open a
+// browser popup with `window.open('about:blank')`, and computes the OAuth
+// redirect as `window.location.origin` — which here is `dsh-app://app`, a
+// scheme the platform refuses. With it, the plugin asks the kernel to use its
+// loopback origin (`http://127.0.0.1:<port>`) instead, which is exactly what
+// the platform accepts.
+//
+// `protocolVersion: 1` is the same marker the official shell publishes, but
+// only the capabilities this shell actually implements are listed: sidebar
+// browser guests, device info and the onboarding credential probe. Missing
+// entries are optional by contract — the kernel's settings-general update UI
+// and the keyboard/texture bridges simply stay unavailable.
+//
+// Main frame only: the account UI is mounted once, in the product document,
+// and marking iframes would let an embedded page believe it is the shell.
+if (typeof process === 'object' && process.isMainFrame === true) {
+  // The product document is the one that gets the full capability surface. Any
+  // other main frame (loading/error pages) only needs the presence marker so
+  // kernel plugins never mistake it for the web build.
+  const productDocument = location.protocol === 'dsh-app:' && location.hostname === 'app'
+
+  if (productDocument) {
+    contextBridgeApi.exposeInMainWorld('dshDesktop', Object.freeze({
+      protocolVersion: 1,
+      browser: browserBridge,
+      /** @returns {Promise<string>} `platform=…; os=…; …` feature string for feedback. */
+      deviceInfo() {
+        return ipcRendererApi.invoke('dsh-desktop:device-info')
+      },
+    }))
+
+    // Desktop onboarding asks the shell whether a model credential already
+    // exists. Without this bridge the account plugin treats "unknown" as "no
+    // key" and shows its full-screen setup guide to users who already have one.
+    contextBridgeApi.exposeInMainWorld('dshOnboarding', Object.freeze({
+      /** @returns {Promise<boolean>} */
+      hasApiKey() {
+        return ipcRendererApi.invoke('dsh-desktop:onboarding-has-api-key')
+      },
+      /** @param {boolean} active - whether the onboarding overlay is visible. */
+      setActive(active) {
+        if (typeof active === 'boolean') ipcRendererApi.send('dsh-desktop:onboarding-active', active)
+      },
+    }))
+
+    // The kernel's locale runtime accepts native languages/preference at boot;
+    // `preference: null` means "no shell override", so the user's in-app
+    // language setting still wins.
+    contextBridgeApi.exposeInMainWorld('__DSH_LOCALE__', Object.freeze({
+      /** @returns {Promise<{languages: string[], preference: string|null}>} */
+      read() {
+        return ipcRendererApi.invoke('dsh-desktop:locale-bootstrap')
+      },
+      /** @param {string} _locale */
+      onChange(_locale) {},
+    }))
+  } else {
+    contextBridgeApi.exposeInMainWorld('dshDesktop', Object.freeze({ protocolVersion: 1 }))
+  }
+}
+
+// Opens the DeepSeek platform sign-in page in the user's browser.
+//
+// The account plugin's desktop branch shows "continue in your browser" and
+// expects a native shell to have opened the URL, the way the official shell's
+// private account channel does. This shell cannot subscribe to that channel,
+// so `dom-observer.js` reports the authorize link it sees and main re-validates
+// it before calling `shell.openExternal`. Only a URL crosses the bridge; the
+// page cannot choose any other action.
+contextBridgeApi.exposeInMainWorld('__dshOpenPlatformLogin', (/** @type {unknown} */ value) => {
+  try {
+    ipcRendererApi.send('shell:open-platform-login', String(value))
   } catch {
     // intentionally empty
   }
@@ -204,3 +363,30 @@ contextBridgeApi.exposeInMainWorld('shell', Object.freeze({
     return () => ipcRendererApi.removeListener('shell:state', listener)
   },
 }))
+// The loading page is the only document that needs the update decision bridge.
+// It is shell-owned (`dsh-app://shell/loading.html`), so a kernel page — even
+// one served from the app origin — cannot answer an update prompt on its own.
+const isShellLoadingDocument = process.isMainFrame === true
+  && location.protocol === 'dsh-app:'
+  && location.hostname === 'shell'
+  && location.pathname === '/loading.html'
+if (isShellLoadingDocument) {
+  contextBridgeApi.exposeInMainWorld('dshUpdate', Object.freeze({
+    /** @returns {void} */
+    accept() {
+      try { ipcRendererApi.send('shell:update-decide', 'accept') } catch { /* ignore */ }
+    },
+    /** @returns {void} */
+    skip() {
+      try { ipcRendererApi.send('shell:update-decide', 'skip') } catch { /* ignore */ }
+    },
+    /** @returns {void} */
+    restart() {
+      try { ipcRendererApi.send('shell:invoke', 'restart-kernel') } catch { /* ignore */ }
+    },
+    /** @returns {void} */
+    quit() {
+      try { ipcRendererApi.send('shell:invoke', 'quit') } catch { /* ignore */ }
+    },
+  }))
+}

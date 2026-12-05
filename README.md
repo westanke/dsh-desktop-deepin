@@ -98,11 +98,11 @@ deb 里**只有壳的代码**，不含 Electron（约 364 MB）、Node（约 25 
 | **dsh-im** | 把 agent 接进你已经在用的聊天软件——飞书、微信、企业微信、钉钉、QQ、Slack、Telegram、Discord、WhatsApp 共 9 个通道，扫码或凭据即可接入。人不必坐在电脑前，在 IM 里就能使唤 agent |
 | **dshmarket** | 内置可视化插件市场：浏览、搜索、一键安装。想再要点什么，不必去记 npm 包名 |
 | **dsh-remote-bridge** | 把 DSH 桥接给可信客户端：聊天、文件、设备等远程访问都走带版本的 REST 接口，并在 WebUI 设置里带一个「手机设置」面板 |
-| **dsh-mcp-panel** | MCP 管理控制台：`/mcp` 查看各 MCP 服务器的健康状态与连接诊断；设置页带服务器增删改（写入需审批、自动备份）与工具试调用台 |
+| **dsh-armory** | MCP / 技能 / 专家 / 插件统一面板：一眼看到各 MCP 连没连上、工具与技能在上下文里占多少 token，设置页可增删改 MCP、导入 11 种客户端配置、召唤专家，并接入四个市场 |
 
 **为什么值得默认装**：这四个恰好覆盖「能远程使唤」（`dsh-im` / `dsh-remote-bridge`）、
-**能自己找插件**（`dshmarket`）、**出问题能自己诊断**（`dsh-mcp-panel`）四件刚需——
-装完就有，不必先知道它们存在。补装/强制重装见下文「推荐插件」。
+**能自己找插件**（`dshmarket`）、**能一站管理 MCP / 技能 / 专家 / 插件并诊断连接**
+（`dsh-armory`）四件刚需——装完就有，不必先知道它们存在。补装/强制重装见下文「推荐插件」。
 
 > 不想要某个？`dsh plugin --profile web remove <包名>`。注意升级 deb 后会按「在不在」
 > 补回，除非改 `tools/install-plugins.sh`。
@@ -134,6 +134,37 @@ Electron 与 Node 的下载都校验对应版本的 `SHASUMS256.txt`；国内镜
 
 发布包在 [GitHub Releases](https://github.com/westanke/dsh-desktop-deepin/releases)
 与 [Gitee Releases](https://gitee.com/westanke/dsh-desktop-deepin/releases)（国内网络推荐 Gitee）。
+
+### 自动更新
+
+打包版启动时会同时查 GitHub 和 Gitee 的 latest release，取版本号更高的一个。
+发现新版本时，启动页在内核启动日志下方显示“发现新版本”、当前版本和本次
+release notes，并给出两个选择：
+
+- **立即更新**：下载当前架构（amd64 / arm64）的 `.deb`；GitHub 提供 digest 时
+  校验 SHA-256，然后调用系统的 deb 安装器（优先默认关联，再回退到
+  `deepin-deb-installer`、`gdebi-gtk` 等）。安装器打开后壳退出，安装完成再手动启动。
+- **跳过此版本**：不下载，继续本次启动；下次启动仍会提示（当前版本没有做
+  “跳过此版本”的持久化）。
+
+检查默认 2.5 秒超时，超时、离线、API 限流或 release 里没有当前架构的包都会
+静默继续启动，不会卡在启动页。托盘/菜单里的“检查更新”复用同一套逻辑，并会
+在对话框里显示失败原因。源码运行默认不检查（没有可替换的安装包）；调试启动页
+时可用 `DSH_DESKTOP_UPDATE_ALLOW_SOURCE=1` 强制启用。
+
+更新源可在 `config.json` 的 `updates` 段调整：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关；`false` 时启动页和菜单都不检查 |
+| `provider` | `auto` | `auto` 同时查两家取最高；也可固定 `github` / `gitee` |
+| `owner` / `repo` | `westanke` / `dsh-desktop-deepin` | GitHub 仓库 |
+| `giteeOwner` / `giteeRepo` | `westanke` / `dsh-desktop-deepin` | Gitee 仓库 |
+| `startupCheck` | `true` | 是否在启动页检查 |
+| `startupCheckTimeoutMs` | `2500` | 启动检查超时（毫秒） |
+| `autoDownload` | `false` | 保留字段；当前始终由用户确认后才下载 |
+
+> 自动更新只替换 deb 安装的应用本体；内核运行时和工作区数据不在更新包里。
 
 | 格式 | 覆盖系统 | 说明 |
 |---|---|---|
@@ -245,7 +276,7 @@ sudo apt remove deepseek-harness-desktop
 |---|---|---|
 | **dsh-im** | 把微信、飞书、企业微信、钉钉、QQ、Telegram、WhatsApp、Slack、Discord、Matrix 等 IM 接入 DSH——在聊天软件里直接使唤你的 agent | [xmanrui/dsh-im](https://github.com/xmanrui/dsh-im) |
 | **dsh-remote-bridge** | 把 DSH 桥接给可信客户端：聊天、文件、设备等远程访问走带版本的 REST 接口，并在 DSH WebUI 里提供「手机设置」面板 | [westanke/dsh-remote-bridge](https://github.com/westanke/dsh-remote-bridge) |
-| **dsh-mcp-panel** | MCP 管理控制台：`/mcp` 命令查看 MCP 服务器健康状态、诊断连接问题 | [PerryLink/dsh-mcp-panel](https://github.com/PerryLink/dsh-mcp-panel) |
+| **dsh-armory** | MCP / 技能 / 专家 / 插件统一面板：查看 MCP 健康状态与工具/技能 token 账本，管理项目级 MCP、导入其他客户端配置、召唤专家 | [2026heshao/dsh-armory](https://github.com/2026heshao/dsh-armory) |
 | **dshmarket** | 内置可视化插件市场：浏览、搜索、一键安装社区插件 | [dsh-market/dsh-market](https://github.com/dsh-market/dsh-market) |
 
 手动补装 / 强制重装：
@@ -412,7 +443,8 @@ dsh: skipping profile bundle "xxx"    ← 哪个插件没加载，看得见
 | 项 | 实现 | 说明 |
 |---|---|---|
 | 导航白名单 | `src/window-policy.js` | 仅精确 origin 可导航；外链限 http/https 交系统浏览器 |
-| 渲染进程权限白名单 | `src/permissions.js` | 仅放行内核需要的麦克风（纯音频）、通知、剪贴板；摄像头等一律拒绝 |
+| 渲染进程权限白名单 | `src/permissions.js` | 仅内核主 frame / 内核 origin 可请求；仅放行麦克风（纯音频）、通知、剪贴板；摄像头、子 frame 一律拒绝 |
+| 侧栏浏览器隔离 | `src/browser-guests.js` / `src/browser-policy.js` | `<webview>` 必须持主进程一次性租约与工作区分区；禁访问应用 origin、下载、权限与嵌套 guest |
 | 沙箱与隔离 | `src/window-policy.js` | `contextIsolation` + 无 Node 集成 |
 | 日志脱敏 | `src/log-redact.js` | 进缓冲区即脱敏，超限丢弃并计数 |
 | 配置原子写 | `src/config-file.js` | 临时文件 + rename，加文件锁（陈旧锁可破） |
@@ -486,7 +518,7 @@ dsh: skipping profile bundle "xxx"    ← 哪个插件没加载，看得见
 | `splashMinMs` | 启动页最短展示时长（默认 3000ms）。内核就绪后至少再停这么久，让你看清启动日志；`0` 表示就绪即切走 |
 | `tray.summonAccelerator` | 全局快捷键，一键召唤/隐藏窗口（默认 `CommandOrControl+Shift+Space`） |
 | `tray.showBalance` / `rechargeUrl` | 是否显示充值入口及其地址 |
-| `updates.*` | 自动更新源（仅打包版生效） |
+| `updates.*` | 自动更新源与启动检查（仅打包版生效，详见“自动更新”） |
 
 ---
 
@@ -505,7 +537,8 @@ dsh: skipping profile bundle "xxx"    ← 哪个插件没加载，看得见
 | dsh 内核 | 任意可运行版本 | 不锁版本，用你已装的 |
 
 **内核版本口径（2026-10-20 补）**：本壳对内核**不设上限、也不设下限**——`start-shell.sh` 探测到
-能跑的 `dsh` 就用（"能跑就行"），Node 与 Electron 才校版本。已核对的两种模式：
+能跑的 `dsh` 就用（"能跑就行"），Node 与 Electron 才校版本。启动后 24 小时内最多查一次
+npm `latest`，发现已安装内核更旧时发一次托盘通知；离线或 registry 失败不影响启动。已核对的两种模式：
 
 | 模式 | 内核版本 | 状态 |
 |---|---|---|
@@ -598,8 +631,12 @@ Loader entry 组成——Host 后端（提供 `ctx.directoryPicker`）和客户�
 现在改成只走一遍文本节点，并跳过不显示内容的 `<script>` / `<style>`，
 同一页面单次判断降到 2.9 ms（快 14.6 倍），长任务从 16 次降到 1 次。
 
-升级到修复版即可。若暂时不能升级，可以先关掉这个壳再开新会话——
-每次重开都会重新注入新脚本；但同一场会话越拖越长，改善有限。
+#### 打开大文档/长代码文件时短暂卡顿
+
+文档预览按 1500 行分页加载，超过后滚到底会继续取下一页；预览里的离屏段落用
+`content-visibility: auto` 跳过了样式和布局。升级到当前版本即可，不需要改设置。
+如果仍觉得首屏慢，通常是文件本身很大（单页上限 1500 行 / 2 MiB）或代码块
+需要 shiki 全量着色；后者要等上游改成渐进着色，壳侧无法按行拆分单个 `<pre>`。
 
 ---
 
@@ -668,6 +705,7 @@ offline 包内嵌官方压缩包与对应的 `SHASUMS256.txt`：`bootstrap.sh` �
 | 模块 | 决定什么 |
 |---|---|
 | `src/window-policy.js` | 窗口能导航到哪、什么能交给系统 |
+| `src/platform-login.js` | 账号登录的 authorize URL 能不能打开、打开成什么样 |
 | `src/readiness.js` | 内核何时算真就绪 |
 | `src/restart-policy.js` | 死掉的内核是否再给一次机会 |
 | `src/directory-picker.js` | 本平台能否信任原生目录对话框 |
@@ -682,6 +720,10 @@ offline 包内嵌官方压缩包与对应的 `SHASUMS256.txt`：`bootstrap.sh` �
 | `src/cli-command.js` | `dsh` 命令怎么装、怎么保证不误删用户的 |
 | `src/background-notice.js` | 「关窗口会不会退出」只问一次，怎么记得住 |
 | `src/theme-bridge.js` | 应用的主题怎么同步到原生界面 |
+| `src/app-update.js` | 版本比较、release 解析、按架构选 deb |
+| `src/app-update-feed.js` | GitHub/Gitee 取最高版本，失败如何降级 |
+| `src/app-update-download.js` | deb 流式下载、摘要校验、调用系统安装器 |
+| `src/startup-update.js` | 启动页的检查→提示→下载→安装状态机 |
 | `src/update-schedule.js` | 更新检查什么时候问、失败了怎么退避 |
 | `src/update-failure.js` | 每种失败该说哪句话 |
 | `src/update-state.js` | 更新进度报给谁、报成什么样 |
@@ -729,11 +771,16 @@ Desktop 发布目标」。其部分能力**无法获取**，因为它们不是�
 - `dsh-app://app` 打包 Web 入口、`desktop-runtime.json` 签名校验
 - 内置 Python / Node / pnpm 三件套分发
 - 官方 COS 更新源、Windows EV 签名与 macOS 公证
-- 平台账号登录（PKCE）
 
 **能复刻的已做**：官方 README 点名 Linux 的三处（目录选择器降级、快捷键 DOM 分发、
 保留应用菜单与 Edit 菜单）加通用项（关于面板、DevTools 快捷键、默认端口 19387、
-权限全拒、窗口几何、崩溃日志、退出确认）。
+权限白名单、窗口几何、崩溃日志、退出确认、原生侧栏浏览器 webview 租约）。
+
+**平台账号登录（PKCE）**：官方桌面端靠私有 Host 通道拿到 `authorizeUrl` 再打开系统
+浏览器；本壳没有这条通道，改为「主 frame 注入 `dshDesktop` 标记 + 观察 UI 渲染出的
+`authorize` 链接 + 主进程复核后 `shell.openExternal`」三步，回调仍落在内核自己的
+`http://127.0.0.1:<port>` 上。下一版（Unreleased）起可用；`src/platform-login.js` 负责「哪些 URL
+可以交给系统」，`src/dom-observer.js` 负责发现链接。
 
 **只能近似的**：退出前「是否有任务在跑」的查询。官方通过私有 IPC 问 Host，本壳没有
 这条通道，因此改为可配置策略（默认每次都问）。

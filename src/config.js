@@ -104,10 +104,14 @@ const DEFAULTS = {
   },
   updates: {
     enabled: true,
-    provider: 'github',
-    owner: 'citrusli2026',
-    repo: 'dsh-desktop',
+    provider: 'auto',
+    owner: 'westanke',
+    repo: 'dsh-desktop-deepin',
+    giteeOwner: 'westanke',
+    giteeRepo: 'dsh-desktop-deepin',
     autoDownload: false,
+    startupCheck: true,
+    startupCheckTimeoutMs: 2_500,
   },
 }
 
@@ -132,6 +136,36 @@ function mergeSection(base, override) {
 }
 
 /**
+ * Earlier releases shipped an `updates` block for electron-updater, with
+ * `enabled: false` and no Gitee/startup keys. That block is not an intentional
+ * "never update" choice on the new updater; carrying it forward would silently
+ * disable the startup check for every existing user. Upgrade only that old
+ * shape, and leave a new-shape `enabled: false` alone.
+ *
+ * @param {Record<string, any>} user
+ * @returns {Record<string, any>}
+ */
+function migrateLegacyUpdates(user) {
+  const updates = user.updates
+  if (typeof updates !== 'object' || updates === null || Array.isArray(updates)) return user
+  if ('giteeRepo' in updates || 'startupCheck' in updates) return user
+  const owner = typeof updates.owner === 'string' ? updates.owner : 'westanke'
+  const repo = typeof updates.repo === 'string' ? updates.repo : 'dsh-desktop-deepin'
+  return {
+    ...user,
+    updates: {
+      ...updates,
+      enabled: true,
+      provider: 'auto',
+      giteeOwner: owner,
+      giteeRepo: repo,
+      startupCheck: true,
+      startupCheckTimeoutMs: 2_500,
+    },
+  }
+}
+
+/**
  * Pure config builder: DEFAULTS < shipped < user. Exported so tests can drive it
  * without touching real filesystem paths.
  *
@@ -140,7 +174,7 @@ function mergeSection(base, override) {
  * @returns {typeof DEFAULTS}
  */
 export function buildConfig(shipped = {}, user = {}) {
-  return /** @type {typeof DEFAULTS} */ (mergeSection(mergeSection(DEFAULTS, shipped), user))
+  return /** @type {typeof DEFAULTS} */ (mergeSection(mergeSection(DEFAULTS, shipped), migrateLegacyUpdates(user)))
 }
 
 /**

@@ -266,6 +266,11 @@ LIST_OUT="$("$DSH_BIN" plugin --profile web list 2>/dev/null || true)"
 PLUGINS=("@xmanrui/dsh-im" dsh-remote-bridge dsh-mcp-panel dshmarket)
 ```
 
+> 说明：以上是本报告写作时（0.2.1）的清单。后续版本已把 `dsh-mcp-panel`
+> 替换为 `dsh-armory`（它包含 MCP 面板，并统一管理技能/专家/插件），
+> 旧用户机器上的 `dsh-mcp-panel` 不再补装、也不主动卸载；以
+> `tools/install-plugins.sh` 当前内容和 CHANGELOG 为准。
+
 **四个插件一个版本都没锁**，全走 `dsh plugin --profile web add <pkg>` 装 latest。
 
 对照本机实际 profile（`~/.dsh/profiles/web/package.json`）：

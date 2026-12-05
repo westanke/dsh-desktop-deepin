@@ -22,7 +22,7 @@
  *
  * Cost model (measured on an 11k-element chat page, Electron 45):
  *
- *   - The indicator attributes are found with eight `querySelector` calls.
+ *   - The indicator attributes are found with five `querySelector` calls.
  *     That is 0.12 ms per check and needs no bookkeeping.
  *   - The text fallback used to re-walk every text node on every check:
  *     1.6 ms of traversal plus 2.9 ms of regular expressions. The kernel
@@ -50,10 +50,7 @@ export const OBSERVER_SOURCE = `(function () {
     '[data-state="generating"]',
     '[data-state="streaming"]',
     '[data-state="busy"]',
-    '[data-loading="true"]',
-    '.dsh-generating',
-    '.dsh-thinking',
-    '.dsh-streaming'
+    '[data-loading="true"]'
   ]
 
   // One alternation instead of four patterns. Four regex tests per text node
@@ -134,6 +131,67 @@ export const OBSERVER_SOURCE = `(function () {
     scanSubtree(document.body)
   }
 
+  // ---------------------------------------------------------------------
+  // Platform sign-in
+  // ---------------------------------------------------------------------
+  //
+  // The kernel's account plugin, when it runs in a desktop shell, delegates
+  // opening the browser to that shell: it shows "continue in your browser"
+  // and renders the authorize URL as an ordinary link. The official shell
+  // receives the URL over a private account channel; this shell does not have
+  // that channel, so it recognises the link the UI is already rendering and
+  // asks the preload to open it.
+  //
+  // Only https URLs on a deepseek.com host whose path contains /authorize are
+  // considered. The preload is a one-way "open this URL" call, and main
+  // re-validates the URL before handing it to the OS, so a false match here
+  // cannot open anything else.
+  var AUTHORIZE_PATTERN = /^https:\\/\\/(?:[a-z0-9-]+\\.)*deepseek\\.com\\/(?:[^?#]*\\/)?authorize(?:[/?#]|$)/i
+  var openedAuthorizeUrls = new Set()
+
+  function maybeOpenPlatformLogin(link) {
+    if (link === null || link === undefined) return
+    if (typeof window.__dshOpenPlatformLogin !== 'function') return
+    var raw = typeof link.getAttribute === 'function' ? link.getAttribute('href') : null
+    if (typeof raw !== 'string' || raw === '') return
+    // Fast reject before URL parsing: almost every anchor in the UI is not the
+    // authorize link, and the streaming page adds links in bursts.
+    if (raw.toLowerCase().indexOf('authorize') === -1) return
+    var absolute
+    try {
+      absolute = new URL(raw, document.baseURI).href
+    } catch (_error) {
+      return
+    }
+    if (!AUTHORIZE_PATTERN.test(absolute)) return
+    // The account section and the sign-in dialog can both render the same
+    // URL; opening it twice would leave two browser tabs behind.
+    if (openedAuthorizeUrls.has(absolute)) return
+    openedAuthorizeUrls.add(absolute)
+    try {
+      window.__dshOpenPlatformLogin(absolute)
+    } catch (_error) {
+      // The bridge is absent outside the shell's window.
+    }
+  }
+
+  // Scan a whole tree once for authorize links. The MutationObserver calls
+  // this at most once per batch, never once per added node: a document render
+  // can add tens of thousands of nodes, and a querySelectorAll per node was
+  // the dominant cost (14 ms for 25k nodes in a synthetic 5000-line preview).
+  function scanPlatformLogin(root) {
+    if (root === null || root === undefined) return
+    if (root.nodeType !== 1 && root.nodeType !== 11) return
+    if (root.nodeType === 1 && String(root.tagName).toUpperCase() === 'A') {
+      maybeOpenPlatformLogin(root)
+    }
+    if (typeof root.querySelectorAll !== 'function') return
+    var links = root.querySelectorAll('a[href]')
+    for (var i = 0; i < links.length; i++) {
+      maybeOpenPlatformLogin(links[i])
+    }
+  }
+
   var busy = false
 
   // Report the initial state too: the shell cannot tell whether a turn is
@@ -142,6 +200,7 @@ export const OBSERVER_SOURCE = `(function () {
   rescan()
   busy = isBusy()
   reportBusy(busy)
+  scanPlatformLogin(document.body)
 
   function reportBusy(now) {
     if (typeof window.shell === 'object' && typeof window.shell.setBusy === 'function') {
@@ -159,18 +218,40 @@ export const OBSERVER_SOURCE = `(function () {
   }
 
   var observer = new MutationObserver(function (records) {
+    var scanAddedLinks = false
     for (var i = 0; i < records.length; i++) {
       var record = records[i]
       if (record.type === 'childList') {
         for (var a = 0; a < record.addedNodes.length; a++) {
-          scanSubtree(record.addedNodes[a])
+          var added = record.addedNodes[a]
+          scanSubtree(added)
+          if (added.nodeType === 1) {
+            if (String(added.tagName).toUpperCase() === 'A') {
+              // The common case: React appends the anchor itself.
+              maybeOpenPlatformLogin(added)
+            } else if (added.childElementCount > 0) {
+              // A container may hold the authorize link. Scanning it per
+              // node would repeat the same descendant walk for every node in
+              // a freshly rendered document, so batch it into one body scan.
+              scanAddedLinks = true
+            }
+          } else if (added.nodeType === 11 && added.childElementCount > 0) {
+            scanAddedLinks = true
+          }
         }
         // Removed nodes need no bookkeeping: they are no longer connected,
         // and hasBusyText() drops them the next time it looks.
       } else if (record.type === 'characterData') {
         recheckText(record.target)
+      } else if (record.type === 'attributes' && record.target !== null) {
+        // A link whose href is filled in after insertion: React can mount the
+        // anchor first and set its target attributes in a later commit.
+        if (String(record.target.tagName).toUpperCase() === 'A') maybeOpenPlatformLogin(record.target)
       }
     }
+    // One body scan per mutation callback, no matter how many records or
+    // added containers it contains.
+    if (scanAddedLinks) scanPlatformLogin(document.body)
     onTransition(isBusy())
   })
 
@@ -179,7 +260,7 @@ export const OBSERVER_SOURCE = `(function () {
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['aria-busy', 'data-state', 'data-loading', 'class']
+    attributeFilter: ['aria-busy', 'data-state', 'data-loading']
   })
 
   // Close the window where a turn completes between observer attach and the

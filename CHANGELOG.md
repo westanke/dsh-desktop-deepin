@@ -6,6 +6,95 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.24] — 2026-12-05
+
+### 新增
+
+- **启动页检查 GitHub/Gitee 更新，确认后下载 deb 并交给系统安装器**
+  启动页在内核启动的同时查询两个 release 源，取最高版本；发现新版本时先显示
+  版本号、当前版本和本次更新说明，由用户选择“立即更新”或“跳过此版本”。
+  立即更新会下载当前架构的 `.deb`（GitHub 提供 SHA-256 时校验摘要），完成后
+  调用系统 deb 安装器；安装器打开后壳退出，把窗口让给安装流程。检查超时、
+  离线或 API 失败静默继续启动，不阻塞内核。菜单里的“检查更新”复用同一套
+  下载/安装逻辑并显示错误详情。新增 `src/app-update.js`、`app-update-feed.js`、
+  `app-update-download.js`、`startup-update.js` 及对应测试。
+- **原生侧栏浏览器（Electron `<webview>` 租约）**
+  web bundle 在非 desktop profile 下禁用了这个标签页，插件只能退回 iframe：既受目标站
+  `X-Frame-Options`/CSP 限制，切 tab 还会丢状态。现在 shell patch 重新启用该标签页，
+  主进程按工作区分发一次性租约和独立存储分区，渲染进程用 `<webview>` 承载页面，
+  主进程逐条校验 `will-attach-webview` 的租约、分区与窗口归属；guest 禁止访问
+  应用自身 origin、禁止下载/权限/嵌套 webview，外链弹窗交回侧栏新 tab。
+  新增 `src/browser-policy.js`（20 个 URL 边界用例）与 `src/browser-guests.js`。
+- **补齐官方桌面桥的其余能力**
+  `dshDesktop` 从空标记升级为 `protocolVersion: 1`，只声明本壳已实现的
+  `browser` / `deviceInfo`；新增 `dshOnboarding.hasApiKey`（只回答“有没有”，
+  不读取密钥值）、`dshOnboarding.setActive`（引导层出现时把窗口最小宽度加到
+  960）、`__DSH_LOCALE__` 语言引导和反馈用设备信息串。
+- **内核落后时给一次提示**
+  启动后 24 小时最多查一次 npm `latest`，已安装内核更旧时发托盘通知；
+  离线、registry 失败或版本不可读都静默跳过，不阻断启动。
+
+### 变更
+
+- **默认插件用 `dsh-armory` 替换 `dsh-mcp-panel`**
+  `tools/install-plugins.sh` 的默认四件套改为 `dsh-im` / `dsh-remote-bridge` /
+  `dsh-armory` / `dshmarket`。`dsh-armory` 覆盖原 MCP 面板，并统一管理技能、
+  专家、插件和四个市场；已经装过 `dsh-mcp-panel` 的机器保持原样，不自动卸载，
+  只是升级时不再把它当作必须补齐的插件。
+
+### 修复
+
+- **DeepSeek 账号登录在桌面壳里必定失败（issue #4）**
+  内核的账号插件用 `'dshDesktop' in globalThis` 判断自己是否跑在桌面壳里。
+  本壳从未注入这个全局，插件于是按 Web 版处理：OAuth 回调地址取
+  `window.location.origin`，也就是 `dsh-app://app`；平台只接受回环地址，
+  `auth_init` 直接返回 `50005`。即使绕过这一步，桌面分支也不会自己打开浏览器
+  ——它把打开浏览器的责任交给壳，而本壳没有官方那条私有 Host 通道。
+  现在 preload 在**主 frame** 注入 `dshDesktop`（`protocolVersion: 1`，
+  只声明本壳已实现的 `browser` / `deviceInfo`），账号插件因此改用内核的
+  `http://127.0.0.1:<port>` 作为回调；`dom-observer.js` 识别 UI 渲染出的
+  `https://…deepseek.com/…/authorize…` 链接，经 `__dshOpenPlatformLogin` 交给主进程，
+  主进程用 `isPlatformLoginUrl` 复核后 `shell.openExternal`，并按桌面主题补上
+  `theme` 参数（与官方 `platformLoginUrl` 一致）。
+  新增 `src/platform-login.js` 纯函数模块与对应单测；观察脚本只在新增子树/属性
+  变化里查链接，不增加整页扫描。
+  注意：`dshDesktop` 是内核多个插件共用的桌面标记，注入后行为随官方桌面端：
+  `ui-chat` 的工作详情默认从 `detailed` 变为 `standard`（用户仍可在设置里改），
+  模型页不再显示 Web 版的欢迎提示，产品分析按桌面端关闭。这些是标记本身的语义，
+  不是本次另改的。
+
+### 性能
+
+- **内核启动与窗口创建并行，就绪轮询从 250 ms 收紧到 100 ms**
+  `startKernel()` 在命令迁移和窗口创建之前启动，窗口照常先显示 loading 页，
+  内核就绪后直接接管；两者不再串行。就绪探测间隔从 250 ms 降到 100 ms，
+  内核开始应答后可更早切到应用页。实测启动仍受内核自身约 5 s 的初始化主导：
+  改前 5.92/5.94 s，改后 5.85–5.96 s，差异基本落在噪声内；能确定的是就绪探测
+  最多可提前 0.15 s 发现可用内核。不改变启动失败、重试和 splash 最短展示的语义。
+
+- **文档预览按 1500 行分页，不再一次解析 5000 行**
+  预览客户端读取文件时不传 `limit`，于是走 Host 的默认上限（5000 行 / 2 MiB）；
+  一页既是 RPC 传输量，也是 Markdown 解析和 shiki 着色的输入。shell patch 现在
+  固定 `workspace-files.maxLines: 1500`，超过 1500 行的文件滚到底继续加载下一页。
+  合成 Electron 45 基准（含一次 style/layout，不含 shiki 和绘制）：
+  5000 行代码 124.6–157.1 ms → 1500 行 41.0 ms；5000 段 Markdown
+  368.5–418.4 ms → 1500 段 104.2–140.5 ms。该上限只影响 `workspace-files`
+  分页调用，agent 的 `read` 工具走独立 fs 插件，不受影响。
+
+- **文档预览的离屏块跳过样式/布局/绘制**
+  向 `[data-document-preview]` 下的 `p/pre/ul/ol/table/blockquote/h1-h6/.katex-display`
+  注入 `content-visibility: auto; contain-intrinsic-size: auto 1.6em`。
+  合成基准：Markdown 5000 段 368–418 ms → 75 ms，1500 段 104–140 ms → 24–33 ms；
+  代码预览因为 shiki 输出是单个 `<pre>`，收益只到整块级别，按行分组仍需上游改。
+  选择器只覆盖文档预览，聊天页保持真实高度（tail-follow 依赖它）。
+
+- **登录链接扫描按 mutation 批次合并，不再对每个新增节点跑一次选择器**
+  此前每个新增子树都 `querySelectorAll('a[href]')`；一次 5000 行文档渲染新增 25k
+  节点时，合成基准 14.1–14.3 ms。现在只有新增节点本身是 `<a>` 时直接判断，
+  容器节点合并成每个 mutation 批次一次全页扫描；同时从 `attributeFilter`
+  去掉 `class`，并删除安装版内核 grep 0 命中的 `.dsh-*` 忙碌选择器（8 次/判断降到 5 次）。
+  登录链接最迟在一个 mutation 批次内打开。
+
 ## [0.2.23] — 2026-11-12
 
 ### 变更
