@@ -653,13 +653,24 @@ npm start                # 启动
 
 ### 打包
 
-打包由 GitHub Actions 自动完成：打 `v*` tag 即产出 amd64 / arm64 两个 deb
-并挂到 GitHub Release，同时同步到 Gitee Release。本仓库有两个 workflow：
+三个平台各自打包、各自发布，互不依赖：
 
-| workflow | 触发 | 作用 |
-|---|---|---|
-| `.github/workflows/ci.yml` | push main / PR | ubuntu 跑测试 + scan-leaks |
-| `.github/workflows/package-linux.yml` | 打 `v*` tag / 手动 | **deb（amd64 + arm64）打包挂 release，并同步 Gitee** |
+| workflow | 平台 | 触发 | 作用 |
+|---|---|---|---|
+| `.github/workflows/ci.yml` | GitHub | push main / PR | 跑测试 + scan-leaks |
+| `.github/workflows/package-linux.yml` | GitHub | 打 `v*` tag / 手动 | 打 deb，只挂 GitHub Release |
+| `.gitcode/workflows/package-atomgit.yml` | AtomGit | 打 `v*` tag / 手动 | **从源码独立打 deb，只发 AtomGit Release** |
+| `tools/sync-gitee-release.mjs` | 手动 | 需要 `GITEE_TOKEN` | 把已发布的 deb 同步到 Gitee |
+
+AtomGit 打包入口和 CI 共用同一个脚本，本地也能完整复现：
+
+```sh
+bash tools/package-atomgit.sh 0.2.24          # amd64 + arm64 都打，先跑单元测试
+bash tools/package-atomgit.sh --skip-tests    # 只打包，跳过测试
+```
+
+AtomGit 流水线不会把产物同步到 Gitee；Gitee 需要发版时，单独配置
+`GITEE_TOKEN` 后运行 `node tools/sync-gitee-release.mjs`。
 
 手动触发打包（或在 Actions 页面点 Run workflow）：
 

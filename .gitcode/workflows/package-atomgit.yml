@@ -1,0 +1,95 @@
+name: Package AtomGit
+
+# AtomGit 自己的打包流水线：从源码开始，在本平台 runner 上打 amd64/arm64
+# 两个 deb，并只发布到 AtomGit Release。
+#
+# 不依赖 GitHub Actions 的产物，也不在这里同步 Gitee——Gitee 要发版时单独
+# 跑 tools/sync-gitee-release.mjs（需要 GITEE_TOKEN）。这样 AtomGit 的
+# 打包/发布可以独立验证、独立重跑。
+#
+# AtomGit 平台语法约束：
+#   - name 只允许字母、数字、空格和 - _ , ; : . / ( )
+#   - runs-on 用数组形式 [os, arch, flavor]
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  package:
+    name: Build debs
+    runs-on: [ubuntu-latest, x64, small]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check runner environment
+        run: |
+          . /etc/os-release && echo "OS: $PRETTY_NAME"
+          echo "Arch: $(uname -m)"
+          command -v dpkg-deb >/dev/null 2>&1 \
+            && echo "dpkg-deb: $(dpkg-deb --version | head -1)" \
+            || { echo "FAIL missing dpkg-deb"; exit 1; }
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Assert Node version gate
+        run: |
+          echo "node: $(node -v)  npm: $(npm -v)"
+          NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
+          if [ "$NODE_MAJOR" -lt 22 ]; then
+            echo "FAIL Node major $NODE_MAJOR is below 22"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          npm config set registry https://registry.npmmirror.com
+          npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Resolve version
+        run: |
+          ref="${ATOMGIT_REF_NAME:-${ATOMGIT_REF:-${GITHUB_REF_NAME:-}}}"
+          case "$ref" in
+            v*) ver="${ref#v}" ;;
+            *)  ver="$(node -p "require('./package.json').version")" ;;
+          esac
+          echo "$ver" > .pkg-version
+          echo "version: $ver (from ref=$ref)"
+
+      - name: Build amd64 + arm64 debs
+        run: bash tools/package-atomgit.sh "$(cat .pkg-version)"
+
+      - name: Upload debs
+        uses: actions/upload-artifact@v4
+        with:
+          name: atomgit-debs
+          path: release/*.deb
+
+  release:
+    name: Publish AtomGit release
+    if: ${{ startsWith(atomgit.ref, 'refs/tags/v') }}
+    needs: [package]
+    runs-on: [ubuntu-latest, x64, small]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download debs
+        uses: actions/download-artifact@v4
+        with:
+          name: atomgit-debs
+          path: release
+
+      - name: Publish release and upload debs
+        # ATOMGIT_TOKEN / ATOMGIT_API_URL / ATOMGIT_REPOSITORY / ATOMGIT_REF_NAME
+        # 由 AtomGit runner 注入；只发 AtomGit，不碰 Gitee。
+        env:
+          RELEASE_DIR: release
+          RELEASE_BODY: |
+            Linux deb（amd64 + arm64），由 AtomGit Actions 从源码独立构建。
+        run: node tools/atomgit-release.mjs
