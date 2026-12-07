@@ -1118,6 +1118,11 @@ async function startKernel() {
     useBrowseDirectoryPicker: useBrowse,
     enableSidebarBrowser: true,
     documentPreviewPageLines: 1500,
+    // Links to anything that is not the DSH UI itself belong to the user's
+    // default browser; only an explicit `browser.openLinksInSystemBrowser:
+    // false` keeps the in-app sidebar browser as the destination. A missing
+    // key (older shipped config) falls through to the DEFAULTS value, `true`.
+    openLinksInSystemBrowser: getConfig().browser?.openLinksInSystemBrowser !== false,
   })
   /** @type {string[]} */
   const patchFiles = []

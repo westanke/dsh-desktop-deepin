@@ -26,6 +26,11 @@
     "exitPolicy": "ask-always",
     "_comment_exitPolicy": "退出确认策略。ask-always=每次退出都弹确认框（默认，因本壳无法像官方那样精确问 Host 是否有任务在跑，故取最保守档）；ask-if-busy=仅在页面观察到内核忙时才问（DOM 观察近似，非官方精确查询）；never=直接退出不询问。"
   },
+  "browser": {
+    "_comment": "浏览器段：应用里点开的网页链接去哪。",
+    "openLinksInSystemBrowser": true,
+    "_comment_openLinksInSystemBrowser": "true=聊天等界面里的 http/https 链接默认交给系统默认浏览器打开（非 dsh 网站一律出壳）；false=保留内核默认，在右侧栏内置浏览器里打开（需侧栏浏览器可用）。壳通过最高优先级的 patch 覆盖层把该偏好写进 ui-chat.linkOpening，因此应用内「设置 → 通用设置 → 网页链接默认打开方式」会被这里覆盖；想改回侧栏请把此项设为 false 并重启壳。"
+  },
   "supervisor": {
     "_comment": "内核守护段：内核崩溃/退出时的自动重启策略（指数退避）。来自官方壳 restart-policy 的复刻。",
     "maxRestartsInWindow": 5,

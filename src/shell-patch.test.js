@@ -14,6 +14,25 @@ describe('buildShellPatch', () => {
     assert.equal(entry?.disabled, false)
   })
 
+  it('sends Chat links to the system browser when the shell is asked to', () => {
+    const row = buildShellPatch({ openLinksInSystemBrowser: true })
+      .find((entry) => entry.id === 'ui-chat')
+    assert.ok(row, 'a ui-chat row must be present')
+    assert.equal(row.name, '@deepseek-ai/dsh-client-ui-chat')
+    // The Chat client reads this exact field; `new-tab` is its name for "leave the
+    // app", because the client calls window.open and the main process turns that
+    // into shell.openExternal.
+    assert.deepEqual(row.config, { linkOpening: 'new-tab' })
+  })
+
+  it('leaves Chat link routing to the kernel default when not asked to change it', () => {
+    assert.equal(buildShellPatch().some((entry) => entry.id === 'ui-chat'), false)
+    assert.equal(
+      buildShellPatch({ openLinksInSystemBrowser: false }).some((entry) => entry.id === 'ui-chat'),
+      false,
+    )
+  })
+
   it('caps the document-preview page size without touching the Host default file', () => {
     const entries = buildShellPatch({ documentPreviewPageLines: 1500 })
     const row = entries.find((entry) => entry.id === 'workspace-files')

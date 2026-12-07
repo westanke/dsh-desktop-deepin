@@ -83,6 +83,13 @@ const DEFAULTS = {
     // policy is declared rather than derived. 'ask-always' is the safe default.
     exitPolicy: 'ask-always',
   },
+  browser: {
+    // Where an HTTP(S) link clicked inside the app goes. `true` hands every
+    // non-DSH URL to the OS default browser, which is what a desktop shell
+    // should do; `false` keeps the kernel default and lets the built-in
+    // sidebar browser tab take it.
+    openLinksInSystemBrowser: true,
+  },
   supervisor: {
     maxRestartsInWindow: 5,
     restartWindowMs: 600_000,

@@ -10,6 +10,13 @@ test('buildConfig: defaults win when nothing is provided', () => {
   assert.equal(cfg.updates.provider, 'auto')
   assert.equal(cfg.updates.startupCheck, true)
   assert.equal(cfg.updates.giteeRepo, 'dsh-desktop-deepin')
+  // A desktop shell sends websites to the user's browser unless told otherwise.
+  assert.equal(cfg.browser.openLinksInSystemBrowser, true)
+})
+
+test('buildConfig: browser link routing can be opted out of', () => {
+  const cfg = buildConfig({}, { browser: { openLinksInSystemBrowser: false } })
+  assert.equal(cfg.browser.openLinksInSystemBrowser, false)
 })
 
 test('buildConfig: shipped overrides defaults', () => {

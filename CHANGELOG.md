@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 变更
+
+- **非 dsh 网站默认交给系统浏览器**
+  聊天等界面里的 http/https 链接此前默认在右侧栏内置浏览器打开；桌面壳里这
+  不是预期落点，非 dsh 网站应离开应用。壳现在通过最高优先级的 patch 覆盖层
+  把 `ui-chat.linkOpening` 固定为 `new-tab`，链接统一由系统默认浏览器接管。
+  新增 `config.json` 的 `browser.openLinksInSystemBrowser`（默认 `true`），
+  设为 `false` 可退回应用内侧栏浏览器并重启生效。
+
 ### 构建
 
 - **AtomGit 使用独立打包流水线**

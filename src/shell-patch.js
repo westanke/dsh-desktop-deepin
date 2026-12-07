@@ -45,12 +45,17 @@
  * @param {number} [options.documentPreviewPageLines] - override the workspace-files
  *   page size. The preview client never sends a limit, so this is the only way to keep
  *   a large Markdown/code file from being parsed and highlighted in one 5000-line chunk.
+ * @param {boolean} [options.openLinksInSystemBrowser] - send ordinary Chat HTTP(S) links
+ *   to the OS default browser instead of the in-app sidebar browser. The Chat client
+ *   resolves this from its `ui-chat` config field `linkOpening`; the kernel default is
+ *   `sidebar`, so a desktop shell declares `new-tab` here.
  * @returns {PatchEntry[]}
  */
 export function buildShellPatch({
   useBrowseDirectoryPicker = false,
   enableSidebarBrowser = false,
   documentPreviewPageLines,
+  openLinksInSystemBrowser = false,
 } = {}) {
   /** @type {PatchEntry[]} */
   const entries = []
@@ -63,6 +68,23 @@ export function buildShellPatch({
       id: 'ui-sidebar-browser',
       name: '@deepseek-ai/dsh-client-ui-sidebar-browser',
       disabled: false,
+    })
+  }
+
+  if (openLinksInSystemBrowser) {
+    // The Chat client defaults `linkOpening` to `sidebar`: with the native sidebar
+    // browser enabled above, a clicked link would open a tab *inside* the app. On a
+    // desktop the OS default browser is the expected destination, so the shell pins
+    // `new-tab` (the client's name for "leave the app": it calls `window.open`, which
+    // the main process turns into `shell.openExternal`).
+    //
+    // This is an overlay, so it outranks a value saved through Settings. That is
+    // deliberate — the shell owns the policy — and `config.json:browser` is the
+    // supported way to opt back into the sidebar browser.
+    entries.push({
+      id: 'ui-chat',
+      name: '@deepseek-ai/dsh-client-ui-chat',
+      config: { linkOpening: 'new-tab' },
     })
   }
 
