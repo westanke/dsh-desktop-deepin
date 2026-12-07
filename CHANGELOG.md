@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 修复
+
+- **整页跳转不再顶掉唯一的应用窗口**
+  插件把页面跳到别处（例如 `window.open` 到 Gitee 授权页）时，桌面壳原先会在
+  **同一个窗口**里就地导航。这个窗口没有标签栏也没有地址栏，导航走之后内核 UI
+  即被销毁，用户无法回到 DSH——「Gitee 登录完回不去」就是这么发生的。
+  现在主窗口永不导航离开应用：同源（内核）页面开一个新窗口打开，异源 http/https
+  交给系统默认浏览器。新窗口是沙箱窗口（无 preload、无 Node、无 `<webview>`），
+  与主窗口共享会话，因此内核鉴权 cookie 仍然有效；它使用普通系统窗口边框，
+  关闭按钮即「返回 DSH」。页面内的重定向链（授权 → 回调）在新窗口里照常走完。
+  实现见 `src/popup-window.js`，测试见 `src/popup-window.test.js`。
+
 ### 变更
 
 - **非 dsh 网站默认交给系统浏览器**

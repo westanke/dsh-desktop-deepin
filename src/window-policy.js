@@ -125,3 +125,67 @@ export function classifyWindowOpen(url, allowedOrigin) {
   if (isAllowedExternal(url)) return 'external'
   return 'deny'
 }
+
+/**
+ * The `dsh-app://` hostname the kernel's UI is served under (see `shell-protocol.js`
+ * `ROUTES.kernel`). Requests there are proxied to the kernel with the launch token
+ * attached, and redirects are resolved by the scheme layer — so a path under this
+ * host can be *any* document, not necessarily the app's own.
+ */
+export const KERNEL_FACADE_HOST = 'app'
+
+/** The `dsh-app://` hostname that serves the shell's own static documents. */
+export const SHELL_DOCS_HOST = 'shell'
+
+/**
+ * Whether a `dsh-app://` URL is the app document itself rather than a proxied path.
+ *
+ * Only the root is the app. `dsh-app://app/<anything>` is forwarded to the kernel
+ * (and any redirect on it is followed inside the scheme layer), which is exactly how a
+ * plugin's `window.open('/dsh-workspace-api/…/oauth/start')` ends up relaying a foreign
+ * login page under this origin. Treating that as "the app" is what once replaced the
+ * only window.
+ *
+ * @param {URL} target
+ * @returns {boolean}
+ */
+function isShellSchemePage(target) {
+  if (target.protocol !== 'dsh-app:') return false
+  if (target.hostname === SHELL_DOCS_HOST) return true
+  if (target.hostname !== KERNEL_FACADE_HOST) return false
+  return target.pathname === '' || target.pathname === '/'
+}
+
+/**
+ * Decides what the shell should do when a page asks for another page.
+ *
+ * One shell, one window, no tab strip: letting the window navigate away from the
+ * app hands the user a page with no way back, because there is no address bar to
+ * retype the app URL. So a navigation is never acted on as "show it here" except
+ * for the shell's own pages and the `dsh-app://` facade — the two URL kinds that
+ * *are* this app.
+ *
+ * The interesting case is a same-origin page: it must not go to the OS browser,
+ * because the kernel authenticates requests with a cookie minted for this
+ * process and the browser would get a 401. Those open in a window of their own
+ * instead (see `popup-window.js`), which is the web's "new tab" for a shell that
+ * has no tabs.
+ *
+ * @param {string} url - the URL the page is asking for
+ * @param {string} allowedOrigin - the origin returned by {@link kernelOrigin}
+ * @returns {'shell' | 'popup' | 'external' | 'ignore'} `shell`: navigate in place;
+ * `popup`: open a window; `external`: hand to the OS; `ignore`: refuse silently
+ */
+export function routeNavigation(url, allowedOrigin) {
+  if (typeof url !== 'string') return 'ignore'
+  // The shell's built-in loading/error pages are `data:` URLs served by nobody.
+  if (url.startsWith('data:')) return 'shell'
+  const target = parse(url)
+  if (target !== null && isShellSchemePage(target)) return 'shell'
+  // A proxied `dsh-app://app/<path>` is also a "same origin" URL to `classifyWindowOpen`
+  // (the whole scheme is allowed there) — the popup branch below covers it.
+  const action = classifyWindowOpen(url, allowedOrigin)
+  if (action === 'same-window') return 'popup'
+  if (action === 'external') return 'external'
+  return 'ignore'
+}

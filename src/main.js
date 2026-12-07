@@ -34,6 +34,7 @@ import { buildShellPatch, serialisePatch } from './shell-patch.js'
 import { writeConfigFile } from './config-file.js'
 import { denyUnexpectedPermissions } from './permissions.js'
 import { DesktopBrowserGuests } from './browser-guests.js'
+import { popupWindowOptions, toPopupTarget } from './popup-window.js'
 import { formatDeviceInfo, readDeviceInfo } from './device-info.js'
 import { hasStoredApiKey } from './onboarding.js'
 import { fetchLatestKernelVersion, kernelUpdateNotice, readKernelVersion } from './kernel-version.js'
@@ -85,9 +86,9 @@ const ERROR_URL = 'dsh-app://shell/error.html'
 const APP_URL = 'dsh-app://app/'
 import {
   SECURE_WEB_PREFERENCES,
-  classifyWindowOpen,
-  isAllowedNavigation,
+  isAllowedExternal,
   kernelOrigin,
+  routeNavigation,
 } from './window-policy.js'
 
 const HOST = '127.0.0.1'
@@ -1601,13 +1602,6 @@ function createWindow() {
     void window.loadURL(APP_URL)
   }
 
-  /**
-   * Whether a URL belongs to the kernel that is actually serving.
-   *
-   * @param {string} url
-   * @returns {boolean}
-   */
-  const isKernelUrl = (url) => origin !== null && isAllowedNavigation(url, origin)
   // Geometry the user last left behind, validated against the displays that
   // are connected now — a monitor unplugged since the last launch would
   // otherwise leave the window somewhere it cannot be seen.
@@ -1692,11 +1686,64 @@ function createWindow() {
   window.on('moved', () => persistWindowState(window))
   if (restored.isMaximized === true) window.maximize()
 
-  // The built-in loading and error pages are `data:` URLs — they are the shell's
-  // own content, served by nobody, so navigation to them is always allowed.
-  // Everything else still goes through the origin policy below.
-  /** @param {string} url */
-  const isShellPage = (url) => url.startsWith('data:')
+  // Pages the app asks for open beside it, never in place.
+  //
+  // The kernel UI is one window with no tab strip. When it hands off to another
+  // page — an OAuth start route, a full-page link — navigating this window would
+  // replace the app and leave the user with no way back: there is no address bar
+  // to retype the app URL and no tab to return to. So every renderer-initiated
+  // navigation away from the app is rerouted: same-origin (kernel) pages get a
+  // sandboxed window, foreign pages keep going to the user's browser. Only the
+  // app document and the shell's own `data:` pages may replace this window.
+  /** @type {Set<Electron.BrowserWindow>} */
+  const popups = new Set()
+
+  /**
+   * Opens `url` in a sandboxed window that shares this window's session.
+   *
+   * A window rather than the system browser is deliberate for kernel pages: the
+   * kernel authenticates each request with a signed cookie minted for this
+   * process, so the browser would get a 401 and the hand-off would dead-end.
+   * Foreign URLs never reach here — `will-navigate` / the window-open handler
+   * send those to `shell.openExternal`.
+   *
+   * The window has no preload and no Node: it is only a page. The native frame
+   * gives the user the close button, which is how such a window is dismissed.
+   *
+   * @param {string} url - http(s) URL to show
+   * @returns {void}
+   */
+  const openPopup = (url) => {
+    const target = toPopupTarget(url, origin)
+    if (target === null) return
+    const popup = new BrowserWindow(popupWindowOptions(target, join(here, '..', 'assets', 'icon.png')))
+    popups.add(popup)
+    const contents = popup.webContents
+
+    // A popup is a browsing window: its page may follow its own redirects,
+    // including the OAuth callback that finishes the hand-off. Only schemes
+    // that could read local content are refused.
+    contents.on('will-navigate', (event, next) => {
+      if (!isAllowedExternal(next)) event.preventDefault()
+    })
+    // Popups do not nest; a link asking for a new window goes to the browser,
+    // the same place a link in the user's browser would open.
+    contents.setWindowOpenHandler(({ url: next }) => {
+      if (isAllowedExternal(next)) void shell.openExternal(next)
+      return { action: 'deny' }
+    })
+    contents.on('will-attach-webview', (event) => event.preventDefault())
+
+    popup.once('ready-to-show', () => {
+      if (!popup.isDestroyed()) popup.show()
+    })
+    popup.on('closed', () => popups.delete(popup))
+    void popup.loadURL(target).catch((error) => {
+      // The window stays up on its blank document and the user closes it;
+      // console is the only report the shell can make here.
+      console.warn(`popup could not load ${target}: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
 
   // Right-click menu. Electron ships with none, so every text field in the
   // kernel UI would be right-click-hostile: no paste into the composer, no
@@ -1748,21 +1795,23 @@ function createWindow() {
   })
 
   webContents.on('will-navigate', (event, url) => {
-    if (isShellPage(url)) return
-    if (!isKernelUrl(url)) {
-      event.preventDefault()
-      if (origin !== null && classifyWindowOpen(url, origin) === 'external') {
-        void shell.openExternal(url)
-      }
-    }
+    const action = routeNavigation(url, origin ?? '')
+    // The app itself, and the shell's own loading/error pages, are the only
+    // navigations that may replace this window.
+    if (action === 'shell') return
+    // Never let the app's only window become another page. Reroute and leave the
+    // kernel UI exactly where the user left it.
+    event.preventDefault()
+    if (action === 'external') void shell.openExternal(url)
+    else if (action === 'popup') openPopup(url)
   })
 
   webContents.setWindowOpenHandler(({ url }) => {
-    const action = origin === null ? 'deny' : classifyWindowOpen(url, origin)
+    const action = routeNavigation(url, origin ?? '')
     if (action === 'external') void shell.openExternal(url)
     // Never `allow`: a new BrowserWindow created this way would not inherit the policy
-    // applied above, so kernel URLs are navigated in place instead.
-    if (action === 'same-window') void webContents.loadURL(url)
+    // applied above, so kernel pages open in a popup this shell owns (and wires) instead.
+    else if (action === 'popup') openPopup(url)
     return { action: 'deny' }
   })
 
@@ -1896,6 +1945,10 @@ function createWindow() {
   window.once('ready-to-show', () => window.show())
   window.on('closed', () => {
     mainWindow = null
+    // Popups are this window's hand-offs, not free-standing apps: they do not
+    // outlive it.
+    for (const popup of popups) if (!popup.isDestroyed()) popup.destroy()
+    popups.clear()
   })
 
   // The loading page is shown immediately; `setKernel` swaps in the kernel

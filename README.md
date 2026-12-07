@@ -443,6 +443,7 @@ dsh: skipping profile bundle "xxx"    ← 哪个插件没加载，看得见
 | 项 | 实现 | 说明 |
 |---|---|---|
 | 导航白名单 | `src/window-policy.js` | 仅精确 origin 可导航；外链限 http/https 交系统浏览器 |
+| 跳转不换主窗口 | `src/popup-window.js` | 页面发起的整页跳转/`window.open` 一律**不覆盖应用窗口**：同源（内核）页面开一个沙箱新窗口（原生边框自带关闭按钮；共享本进程会话的内核 cookie，故仍能通过这些页面的鉴权），异源 http/https 交系统浏览器 |
 | 渲染进程权限白名单 | `src/permissions.js` | 仅内核主 frame / 内核 origin 可请求；仅放行麦克风（纯音频）、通知、剪贴板；摄像头、子 frame 一律拒绝 |
 | 侧栏浏览器隔离 | `src/browser-guests.js` / `src/browser-policy.js` | `<webview>` 必须持主进程一次性租约与工作区分区；禁访问应用 origin、下载、权限与嵌套 guest |
 | 沙箱与隔离 | `src/window-policy.js` | `contextIsolation` + 无 Node 集成 |
@@ -501,6 +502,13 @@ dsh: skipping profile bundle "xxx"    ← 哪个插件没加载，看得见
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `openLinksInSystemBrowser` | `true` | `true`：聊天等界面里点开的 http/https 链接一律交给**系统默认浏览器**，非 dsh 网站不留在应用内。`false`：保留内核默认，在右侧栏内置浏览器里打开（需侧栏浏览器可用） |
+
+这条只管**链接**。**整页跳转**（插件把 `window.open` 指到 / 自己跳转到别的页面，例如
+Gitee 授权）另有固定规则，不受此设置影响：桌面壳绝不把唯一的应用窗口换成别的页面，
+因为那个窗口没有标签栏也没有地址栏，换掉之后用户就回不到 DSH 了。规则是——同源页面
+（含内核自己的路由，如 `/dsh-workspace-api/manage/rendezvous/oauth/start`）在**新窗口**
+打开，异源 http/https 交给系统默认浏览器。新窗口是普通窗口：系统标题栏有最小化/关闭
+按钮，关闭它即回到应用，授权流程照常在窗口内完成。
 
 壳通过最高优先级的 patch 覆盖层把该偏好写成 `ui-chat.linkOpening: 'new-tab'`，
 所以它会**覆盖**应用内「设置 → 通用设置 → 网页链接默认打开方式」那一项；想改回

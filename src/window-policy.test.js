@@ -6,6 +6,7 @@ import {
   isAllowedNavigation,
   kernelOrigin,
   kernelWebSocketUrl,
+  routeNavigation,
   SECURE_WEB_PREFERENCES,
 } from './window-policy.js'
 
@@ -106,5 +107,48 @@ describe('SECURE_WEB_PREFERENCES', () => {
       SECURE_WEB_PREFERENCES.nodeIntegration = true
     })
     assert.equal(SECURE_WEB_PREFERENCES.nodeIntegration, false)
+  })
+})
+
+describe('routeNavigation', () => {
+  it('lets only the app itself replace the window', () => {
+    assert.equal(routeNavigation('data:text/html,loading', ORIGIN), 'shell')
+    assert.equal(routeNavigation('dsh-app://app/', ORIGIN), 'shell')
+    assert.equal(routeNavigation('dsh-app://shell/loading.html', ORIGIN), 'shell')
+  })
+
+  it('treats a proxied facade path as another page, not as the app', () => {
+    // The scheme layer follows redirects itself, so this URL can end up relaying a
+    // foreign document under the app origin — Gitee's login page did exactly that.
+    assert.equal(
+      routeNavigation('dsh-app://app/dsh-workspace-api/manage/rendezvous/oauth/start', ORIGIN),
+      'popup',
+    )
+    assert.equal(routeNavigation('dsh-app://app/session/1', ORIGIN), 'popup')
+  })
+
+  it('opens same-origin pages in a window of their own, never in place', () => {
+    // The case that stranded users on the Gitee login page: a plugin's relative
+    // `window.open` resolves onto the kernel origin.
+    assert.equal(routeNavigation(`${ORIGIN}/dsh-workspace-api/manage/rendezvous/oauth/start`, ORIGIN), 'popup')
+    assert.equal(routeNavigation(`${ORIGIN}/`, ORIGIN), 'popup')
+  })
+
+  it('hands foreign http(s) pages to the system browser', () => {
+    assert.equal(routeNavigation('https://gitee.com/oauth/authorize', ORIGIN), 'external')
+    assert.equal(routeNavigation('http://example.com/', ORIGIN), 'external')
+  })
+
+  it('refuses schemes that could expose local content', () => {
+    assert.equal(routeNavigation('file:///etc/passwd', ORIGIN), 'ignore')
+    assert.equal(routeNavigation('javascript:alert(1)', ORIGIN), 'ignore')
+    // @ts-expect-error - the runtime hands us whatever the event carried
+    assert.equal(routeNavigation(undefined, ORIGIN), 'ignore')
+  })
+
+  it('treats a same-origin URL as external before the kernel origin is known', () => {
+    // Until the kernel reports its port there is no cookie yet, so a popup would
+    // 401; the browser is the honest fallback for something that has a URL.
+    assert.equal(routeNavigation(`${ORIGIN}/x`, ''), 'external')
   })
 })
