@@ -32,17 +32,18 @@ jobs:
             && echo "dpkg-deb: $(dpkg-deb --version | head -1)" \
             || { echo "FAIL missing dpkg-deb"; exit 1; }
 
-      - name: Setup Node 22
+      - name: Setup Node 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.23'
 
       - name: Assert Node version gate
         run: |
           echo "node: $(node -v)  npm: $(npm -v)"
           NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
-          if [ "$NODE_MAJOR" -lt 22 ]; then
-            echo "FAIL Node major $NODE_MAJOR is below 22"
+          NODE_MINOR="$(node -v | sed 's/^v//' | cut -d. -f2)"
+          if [ "$NODE_MAJOR" -lt 24 ] || { [ "$NODE_MAJOR" -eq 24 ] && [ "$NODE_MINOR" -lt 23 ]; }; then
+            echo "FAIL Node $(node -v) is below v24.23 (kernel 0.2.3 engines)"
             exit 1
           fi
 

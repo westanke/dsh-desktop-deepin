@@ -62,7 +62,7 @@ Tauri 体积小、内存低，看着是更"现代"的选择，社区里也有同
 
 **Electron 的取舍正好相反**：它自带 Chromium，**不依赖系统 WebView**，所以 Deepin 20 /
 UOS 20 这类老系统与 Deepin 25 / UOS 25 这类新系统跑的是**同一个浏览器内核**，行为可预期；
-代价是首次启动要下载约 180 MB 运行时——而这一点被「deb 只装约 160 KB 壳代码 + 装完后台
+代价是首次启动要下载约 120 MB 运行时——而这一点被「deb 只装约 220 KB 壳代码 + 装完后台
 预下载」抵掉了。
 
 ### 界面与官方壳同源：`dsh-app://` 与原生右键菜单
@@ -81,31 +81,36 @@ DevTools 里看到的请求域名是壳域，而不是每换一个内核端口�
 > 补一句实话：本壳的代码基线本就来自一个 Electron 壳，改用 Tauri 意味着重写窗口、托盘、
 > 菜单与进程治理全部上层——但即便从零开始，上面第一条（WebView 依赖）也足以让 Tauri 2 出局。
 
-### 安装包约 160 KB，运行时按需获取
+### 在线包约 220 KB，运行时按需获取
 
-deb 里**只有壳的代码**，不含 Electron（约 364 MB）、Node（约 25 MB）与 dsh 内核（约 30 MB）。
+deb 里**只有壳的代码**，不含 Electron（约 274 MB）、Node（约 204 MB）与 dsh 内核（约 30 MB）。
 装完后 `postinst` 会**以你自己的账号**在后台预下载，等你去点启动器时通常已经就绪——
-「装完即用」的体验，而包还是 160 KB。机器上已有可复用的运行时则完全不下。
+「装完即用」的体验，而包还是 220 KB。机器上已有可复用的运行时则完全不下。
 
-### 开箱自带四个插件，不用去市场翻
+### 不预置第三方插件；该有的能力官方内核都自带
 
-首次启动（以及每次 deb 升级）会自动补齐下面四个社区插件。已装的**不覆盖你的版本**，
-升级后缺失的会被补回。四个都各自解决一件「用得下去」的刚需，其中 `dshmarket`（★5.5k）
-与 `dsh-im`（★1.6k）是社区里最热的两块：
+deb 里**没有任何第三方插件**，新装用户的 profile 只有两个官方 bundle
+（`@deepseek-ai/dsh-base` 与 `@deepseek-ai/dsh-web-app`）。这不是「少了东西」——
+日常要用的能力官方内核已经带上，而且都在本包里：
 
-| 插件 | 它让你能做什么 |
+| 能力 | 官方模块（随内核打包） |
 |---|---|
-| **dsh-im** | 把 agent 接进你已经在用的聊天软件——飞书、微信、企业微信、钉钉、QQ、Slack、Telegram、Discord、WhatsApp 共 9 个通道，扫码或凭据即可接入。人不必坐在电脑前，在 IM 里就能使唤 agent |
-| **dshmarket** | 内置可视化插件市场：浏览、搜索、一键安装。想再要点什么，不必去记 npm 包名 |
-| **dsh-remote-bridge** | 把 DSH 桥接给可信客户端：聊天、文件、设备等远程访问都走带版本的 REST 接口，并在 WebUI 设置里带一个「手机设置」面板 |
-| **dsh-armory** | MCP / 技能 / 专家 / 插件统一面板：一眼看到各 MCP 连没连上、工具与技能在上下文里占多少 token，设置页可增删改 MCP、导入 11 种客户端配置、召唤专家，并接入四个市场 |
+| MCP 客户端与管理接口 | `@deepseek-ai/dsh-mcp-client` / `dsh-mcp-manager` / `dsh-mcp-resources`（含 `@modelcontextprotocol` SDK） |
+| 终端 / 长驻命令 | `dsh-experimental-terminal-bundle`（插件页里开关） |
+| 网页搜索与获取 | 内核内置（设置里选提供方） |
+| 子智能体 / 团队 / 循环 | `dsh-agent`、`dsh-agent-team`、`dsh-agent-loop` |
+| 会话、文件、权限模式 | `dsh-base` / `dsh-web-app` |
 
-**为什么值得默认装**：这四个恰好覆盖「能远程使唤」（`dsh-im` / `dsh-remote-bridge`）、
-**能自己找插件**（`dshmarket`）、**能一站管理 MCP / 技能 / 专家 / 插件并诊断连接**
-（`dsh-armory`）四件刚需——装完就有，不必先知道它们存在。补装/强制重装见下文「推荐插件」。
+第三方插件是「场景选择」而不是「开箱必需」：IM 通道、远程桥、插件市场都会扩大
+安全面与维护面，应由部署方按机器决定。要预置时把 npm 包名填进
+`tools/install-plugins.sh` 的 `PLUGINS`（默认空数组），或手工执行：
 
-> 不想要某个？`dsh plugin --profile web remove <包名>`。注意升级 deb 后会按「在不在」
-> 补回，除非改 `tools/install-plugins.sh`。
+```sh
+dsh plugin --profile web add dshmarket     # 例：想要的自己加
+```
+
+> 官方内核**没有**可视化 MCP 管理面板（那种控制台属于第三方插件）；MCP 服务器的
+> 增删改走内核自带的 MCP 管理接口。
 
 ### 失败路径都被认真对待
 
@@ -168,23 +173,24 @@ release notes，并给出两个选择：
 
 | 格式 | 覆盖系统 | 说明 |
 |---|---|---|
-| `*.deb`（amd64 / arm64） | Debian / Ubuntu / **UOS / Deepin** / 麒麟 | 在线版，约 160 KB；装到 `/opt`，注册启动器与图标，首启下载运行时 |
-| `*-offline-*.deb`（自建） | 同上 | **不在 release 提供**。有内网/离线机需求时自己打：见下文「离线双通道」 |
+| `*.deb`（amd64 / arm64） | Debian / Ubuntu / **UOS / Deepin** / 麒麟 | 在线版，约 220 KB；装到 `/opt`，注册启动器与图标，首启下载运行时 |
+| `*-offline-*.deb`（自建） | 同上 | **全自带**：Electron + Node + dsh 内核，约 317 MB，首启零下载。不在 release 提供，见下文「离线双通道」 |
 
-### 安装包只有约 160 KB——因为运行时按需获取
+### 在线包只有约 220 KB——因为运行时按需获取
 
-**这一点必须在安装前知道：首次启动会下载 Electron（约 180 MB），需要等几分钟。**
+**这一点必须在安装前知道：在线包首次启动会下载 Electron（约 120 MB），需要等几分钟。**
+（要装完即用、首启零下载，用 `--offline` 打全自带包，见下文「离线双通道」。）
 
-这个 deb 里**只有壳的代码**，不含 Electron、Node 与 dsh 内核。原因很直接：
+这个在线 deb 里**只有壳的代码**，不含 Electron、Node 与 dsh 内核。原因很直接：
 
 | 组件 | 单独体积 | 为什么不打包 |
 |---|---|---|
-| Electron 运行时 | 约 364 MB | **包体积的主要来源**，占了原本 250 MB 安装包的绝大部分 |
-| Node 运行时 | 约 25 MB | 你机器上多半已经有了，内核可以直接用系统的 |
-| dsh 内核 | 约 30 MB | 同上；而且内核升级频繁，打进包会很快过时 |
+| Electron 运行时 | 解包约 274 MB（下载约 120 MB） | **包体积的主要来源**，占了原本 250 MB 安装包的绝大部分 |
+| Node 运行时 | 解包约 204 MB（下载约 56 MB） | 你机器上多半已经有了，内核可以直接用系统的 |
+| dsh 内核 | npm 包约 30 MB；铺开 814 MB，剪裁后约 457 MB | 同上；而且内核升级频繁，打进包会很快过时 |
 
-把这三样打进去，安装包会从 **约 160 KB 膨胀到 250 MB 以上**，而其中 90% 的内容对
-「已经装过 dsh 的机器」是重复的。所以本包采取按需获取：
+把这三样打进去，安装包会从 **约 220 KB 膨胀到 317 MB**（压缩后；其中内核依赖树占大头），
+而其中 90% 的内容对「已经装过 dsh 的机器」是重复的。所以在线包采取按需获取：
 
 ```sh
 # 装完后首次启动前，先跑一次自检（会告诉你要不要下载）
@@ -200,10 +206,10 @@ bash /opt/deepseek-harness-desktop/tools/bootstrap.sh install
 
 | 缺什么 | 下载量 | 大致耗时 |
 |---|---|---|
-| 只缺 Node | 约 25 MB | 十几秒 |
+| 只缺 Node | 约 56 MB | 几十秒 |
 | 只缺 dsh 内核 | 约 30 MB | 几十秒 |
-| **只缺 Electron** | **约 180 MB** | **几分钟** ← 最常见的情况 |
-| 三者都缺 | 约 235 MB | 几分钟 |
+| **只缺 Electron** | **约 120 MB** | **几分钟** ← 最常见的情况 |
+| 三者都缺 | 约 206 MB | 几分钟 |
 
 下载**只发生一次**。全部就绪后会把解析出的绝对路径写回
 `config.json`（备份为 `config.json.bak-bootstrap`），之后每次启动都是零检测、秒开。
@@ -219,18 +225,32 @@ bash /opt/deepseek-harness-desktop/tools/bootstrap.sh install
 > 为什么优先国内源：上游 `nodejs.org`、GitHub Releases 与 `registry.npmjs.org` 在大陆
 > 网络下经常超时或极慢，而上述镜像是同步的完整副本。脚本会在主源失败时自动切备用源。
 
-**想避开首次下载？** 如果你的机器上已经有 Electron ≥ 33、Node ≥ 22.15 和任意可用的
+**想避开首次下载？** 如果你的机器上已经有 Electron ≥ 33、Node ≥ 24.23 和任意可用的
 `dsh`，`bootstrap.sh check` 会全部识别为已就绪，**不会有任何下载**。检测顺序是
 `config.json` 指定路径 → `PATH` → 常见安装位置，命中即复用。
 
 ### 请用 apt 安装 deb，不要用 dpkg -i
 
-`dpkg -i` 不解析依赖，缺库时直接失败。本包声明的运行时依赖：
+`dpkg -i` 不解析依赖，缺库时直接失败。本包声明的运行时依赖（`|` 表示任一满足：
+老系统走前者，Debian 13 / Ubuntu 24.04 起的 `*t64` 改名包走后者；托盘指示器在
+UOS 20 / Debian 10 上只有 `libappindicator3-1`）：
 
 ```
-libgtk-3-0  libnotify4  libnss3  libxss1  libxtst6
-xdg-utils  libatspi2.0-0  libayatana-appindicator3-1
+bash  curl | wget  tar  gzip  unzip  ca-certificates
+libgtk-3-0 | libgtk-3-0t64        libnotify4  libnss3  libxss1  libxtst6
+libatspi2.0-0 | libatspi2.0-0t64  libgbm1     libasound2 | libasound2t64
+libayatana-appindicator3-1 | libappindicator3-1
+xdg-utils
 ```
+
+依赖清单的唯一真相源是 `tools/build-deb.sh` 的 `RUNTIME_DEPS`；打包完成后会
+逐项断言产物 `Depends` 真的包含它们（少一个就构建失败），所以这份文档不会
+再次与包脱节。
+
+另有 **`Recommends: zenity`**（`RECOMMENDED_DEPS`）：内核的「原生目录选择器」
+在 Linux 上就是拉 zenity（kdialog 为备选）。装上它，工作区选目录走系统对话框；
+内网/离线机 apt 拿不到时正常跳过，壳探测到缺失后切到**应用内浏览模式**——
+同样能逐级浏览、直接输路径、新建文件夹，只是对话框长在页面里。
 
 ```sh
 sudo apt install ./DeepSeek-Harness-Desktop-<版本>-amd64.deb
@@ -242,7 +262,7 @@ sudo apt install ./DeepSeek-Harness-Desktop-<版本>-amd64.deb
 
 `apt install` 结束后，安装脚本会以**你自己的账号**（不是 root）在后台自动开始
 下载运行时 —— 所以绝大多数情况下，等你双击启动器时它已经就绪，跟「装完即用」
-没区别，而包还是只有 160 KB。
+没区别，而包还是只有 220 KB。
 
 - 下载在后台跑，`apt install` 立即返回，不会卡住安装进度
 - 日志：`~/.dsh-desktop/bootstrap-postinst.log`
@@ -265,12 +285,16 @@ sudo apt remove deepseek-harness-desktop
 
 ---
 
-## 推荐插件（默认随运行时自动安装）
+## 可选插件（默认不装）
 
-以下四个社区插件由 `tools/install-plugins.sh` 在**运行时就绪后自动安装**
-（升级 deb 时 postinst 也会补装缺失的；已装的跳过、不覆盖你的版本）。
-不想要某个？`dsh plugin --profile web remove <包名>` 即可——注意升级后会
-被自动补回（查重只认「在不在」）。
+默认清单**为空**：装完就是纯官方内核，不会有任何第三方插件。下面几个是社区里
+常用的，**要不要装由部署方按机器决定**——把 npm 包名填进
+`tools/install-plugins.sh` 的 `PLUGINS`，然后：
+
+```sh
+bash /opt/deepseek-harness-desktop/tools/install-plugins.sh          # 补缺的
+bash /opt/deepseek-harness-desktop/tools/install-plugins.sh force    # 全部重装
+```
 
 | 插件 | 干什么 | 链接 |
 |---|---|---|
@@ -278,6 +302,8 @@ sudo apt remove deepseek-harness-desktop
 | **dsh-remote-bridge** | 把 DSH 桥接给可信客户端：聊天、文件、设备等远程访问走带版本的 REST 接口，并在 DSH WebUI 里提供「手机设置」面板 | [westanke/dsh-remote-bridge](https://github.com/westanke/dsh-remote-bridge) |
 | **dsh-armory** | MCP / 技能 / 专家 / 插件统一面板：查看 MCP 健康状态与工具/技能 token 账本，管理项目级 MCP、导入其他客户端配置、召唤专家 | [2026heshao/dsh-armory](https://github.com/2026heshao/dsh-armory) |
 | **dshmarket** | 内置可视化插件市场：浏览、搜索、一键安装社区插件 | [dsh-market/dsh-market](https://github.com/dsh-market/dsh-market) |
+
+已装的不会被覆盖；默认清单为空时，升级 deb 也不会有任何东西被自动补回。
 
 手动补装 / 强制重装：
 
@@ -550,8 +576,8 @@ Gitee 授权）另有固定规则，不受此设置影响：桌面壳绝不把�
 
 | 组件 | 最低版本 | 说明 |
 |---|---|---|
-| Electron | ≥ 33 | 壳的运行环境。没有会下载约 180 MB |
-| Node | ≥ 22.15 | 内核用了 `zlib.createZstdDecompress`，更早的版本起不来 |
+| Electron | ≥ 33 | 壳的运行环境。没有会下载约 120 MB |
+| Node | ≥ 24.23 | 内核 0.2.3 的 engines 是 `^24.22.3 \|\| >=26.13.1`；更早的版本起不来 |
 | dsh 内核 | 任意可运行版本 | 不锁版本，用你已装的 |
 
 **内核版本口径（2026-10-20 补）**：本壳对内核**不设上限、也不设下限**——`start-shell.sh` 探测到
@@ -560,19 +586,19 @@ npm `latest`，发现已安装内核更旧时发一次托盘通知；离线或 r
 
 | 模式 | 内核版本 | 状态 |
 |---|---|---|
-| bundled（deb 安装目录自带） | **`0.2.0-rc.2`**（`upstream.lock.json` 唯一真相源，sha512 校验） | 已验证；升级需显式改锁 |
-| system（用本机已装的 `dsh`） | **任意**，含 `0.2.1-rc.2` | 已做静态接口核对，待真机回归 |
+| bundled（deb 安装目录自带，`resources/kernel`） | **`0.2.3-alpha.4`**（`upstream.lock.json` 唯一真相源，sha512 校验） | 已验证；升级需显式改锁 |
+| system（用本机已装的 `dsh`） | **任意**，含 `0.2.3-alpha.4` | 已验证（真机启动 + UI 加载） |
 
-对 DSH `0.2.1-rc.2` 的核对结论：壳不依赖任何 `@deepseek-ai/*` npm 包（壳的 `package.json` 无
+对 DSH `0.2.2-rc.2` / `0.2.3-alpha.4` 的核对结论：壳不依赖任何 `@deepseek-ai/*` npm 包（壳的 `package.json` 无
 `@deepseek-ai` 依赖，内核版本与壳的依赖树完全脱钩），CLI 面（`--profile web` / `--patch` /
-`plugin add`）、profile 约定、双通道（`dsh-app://` scheme + `webRequest` 改写）三层在两版间
-**逐字一致**。因此声明：**最低支持 DSH `0.2.0-rc.2`，推荐 `0.2.1-rc.2`**。两条注意：
+`plugin add`）、profile 约定、双通道（`dsh-app://` scheme + `webRequest` 改写）两层在多个版本间
+**逐字一致**。因此声明：**最低支持 DSH `0.2.0-rc.2`，推荐 `0.2.3-alpha.4`**。两条注意：
 0.2.1 收紧了 `isTrustedApiRequest` 的同源校验，且移除了 6 个包（`dsh-hooks-claude-code` /
 `dsh-hooks-codex` / `dsh-tool-ralph` / `dsh-webhook` / `dsh-webhook-github` /
 `dsh-experimental-schedule-bundle`）——**旧 profile 的 `bundles` 清单若列了它们会 import 失败**。
 完整清单见本仓 `docs/DSH-0.2.1-ADAPTATION.md`。
 
-**开发**：Node.js ≥ 22.15.0。
+**开发**：Node.js ≥ 24.23.0。
 
 **系统内核模式**（当前默认）：需要本机已装 `dsh`，`launcher.systemDsh` 指向它。
 此模式下不下载 bundled 内核，内核版本就是你装的那个。
@@ -708,10 +734,12 @@ gh workflow run package-linux.yml --repo westanke/dsh-desktop-deepin
 bash tools/build-deb.sh amd64   # 或 arm64；第二个参数可指定版本号
 ```
 
-产物在 `release/`。**本地打包不会下载内核、Node 或 Electron**——这三样由最终用户
-运行时按需获取（见「下载与安装」），deb 里只有约 160 KB 的壳代码。
+产物在 `release/`。**默认（在线）包不下载也不内嵌运行时**——Electron / Node / 内核由最终
+用户运行时按需获取（见「下载与安装」），deb 里只有约 220 KB 的壳代码；加 `--offline`
+则把 Electron、Node 与 dsh 内核（`resources/kernel`，剪裁后约 457 MB）全部内嵌。
 
 **离线双通道（自建，不在 release 提供）**：给无法稳定访问网络的机器打全自带包——
+随包带 Electron、Node 与 **dsh 内核**，装完首启零下载。
 
 ```sh
 # 1. 先把两个官方运行时压缩包放到 release/（npmmirror 或官方源均可）
@@ -725,13 +753,20 @@ curl -L -o "release/node-${NODE_VER}-linux-${ARCH_LABEL}.tar.gz" \
 curl -L -o "release/electron-${ELECTRON_VER}-linux-${ARCH_LABEL}.zip" \
   "https://npmmirror.com/mirrors/electron/${ELECTRON_VER}/electron-${ELECTRON_VER}-linux-${ARCH_LABEL}.zip"
 
-# 2. 加 --offline 打包，产物名带 -offline 后缀（约 150MB）
+# 2. 把本机已装的内核铺进 resources/kernel（复制 + 剪裁，不联网）。
+#    版本由 upstream.lock.json 锁定；默认取 npm 全局安装的那一份，
+#    也可用 DSH_KERNEL_SRC=/path/to/@deepseek-ai/dsh 指定。
+npm run bundle:kernel
+
+# 3. 加 --offline 打包，产物名带 -offline 后缀（约 317MB）
 bash tools/build-deb.sh amd64 <版本> --offline
 ```
 
 offline 包内嵌官方压缩包与对应的 `SHASUMS256.txt`：`bootstrap.sh` 检测到缺运行时
 时**优先解包内置的**（校验通过后免下载直接就位），内置缺失或校验失败才回退在线
-下载——一份代码，在线/离线两种产物。
+下载。内核则是**目录直读**（`/opt/.../resources/kernel`，不占用户磁盘、无需解包）：
+`start-shell.sh` / `bootstrap.sh` 在找不到系统 `dsh` 时回落到它——一份代码，在线/离线
+两种产物。
 
 ### 模块布局
 

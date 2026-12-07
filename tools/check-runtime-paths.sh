@@ -123,6 +123,74 @@ else
   say_bad "start-shell.sh 的失败提示没有指向 npm 日志"
 fi
 
+printf '\n包内自带内核（offline deb）\n'
+# 三个消费方必须指向同一条路径：start-shell（启动）、bootstrap（自检/补装）、
+# build-deb（打包时把它塞进 /opt）。任一方漂移，离线包的表现就是「装了却还在
+# 联网下内核」，或者 check 报缺内核。
+BUNDLED_BIN_REL='resources/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js'
+for f in "$start" "$bootstrap" "$plugins"; do
+  if grep -qF "$BUNDLED_BIN_REL" "$f" 2>/dev/null; then
+    say_ok "$(basename "$f") 认包内自带内核"
+  else
+    say_bad "$(basename "$f") 不认包内自带内核（只有自带内核的机器上会误报未找到 dsh）"
+  fi
+done
+if grep -qF 'resources/kernel' "$here/build-deb.sh" 2>/dev/null; then
+  say_ok "build-deb.sh 会把 resources/kernel 打进 offline 包"
+else
+  say_bad "build-deb.sh 不打包 resources/kernel（offline 包仍缺内核）"
+fi
+# 自带内核不得被回填进用户配置：它是包的一部分，卸包后就是一条死路径。
+# 两个脚本都要有判据，且各自在自己的回填路径上用它（start 走 DSH_WRITE，
+# bootstrap 走把 DSH_BIN 置空）。
+for f in "$start" "$bootstrap"; do
+  if grep -q '^is_bundled_kernel() {' "$f" 2>/dev/null; then
+    say_ok "$(basename "$f") 具备自带内核判据 is_bundled_kernel"
+  else
+    say_bad "$(basename "$f") 缺 is_bundled_kernel（自带内核会被写死进 config）"
+  fi
+done
+if grep -qF 'set_user_kv systemDsh "$DSH_WRITE"' "$start" 2>/dev/null \
+   && grep -qF 'if is_bundled_kernel "$DSH_BIN"; then' "$bootstrap" 2>/dev/null; then
+  say_ok "两处回填都跳过自带内核（不会把 /opt 路径写进用户配置）"
+else
+  say_bad "回填没有跳过自带内核（卸包后 config 里会留死路径）"
+fi
+
+# offline 解包后必须用「确定路径」取回结果，不能再走 locate：
+# locate 的签名是 (配置值, 命令名, 候选...)，单参数调用在 set -u 下因 $2 未绑定
+# 而返回空 —— 症状是「解包成功却仍去联网下载」，而离线机上下载必失败。
+if grep -qF 'node-${NODE_WANT}-linux-$(arch_label)/bin/node' "$bootstrap" 2>/dev/null \
+   && grep -qF 'electron-${ELECTRON_WANT}/electron' "$bootstrap" 2>/dev/null; then
+  say_ok "bootstrap.sh 解包后用确定路径回填（不再单参调用 locate）"
+else
+  say_bad "bootstrap.sh 解包后的路径回填可能又走了 locate（解包成功仍会联网）"
+fi
+
+printf '\n默认插件清单\n'
+# 本仓的发布策略：出包即纯官方内核，不预置第三方插件（官方内核自带 MCP、
+# 终端、搜索/获取、子智能体等）。要改策略就把这两条断言一起改。
+if grep -q '^PLUGINS=()' "$plugins" 2>/dev/null; then
+  say_ok "install-plugins.sh 默认清单为空（纯官方内核）"
+else
+  say_bad "install-plugins.sh 预置了第三方插件（默认应为空）"
+fi
+if grep -q 'PLUGINS\[@\]' "$plugins" 2>/dev/null; then
+  say_ok "空清单有早退保护（不会为装插件去下载 pnpm）"
+else
+  say_bad "空清单缺早退保护（install 会白跑 ensure_pnpm）"
+fi
+
+printf '\n内核版本下发\n'
+# 在线安装路径必须按锁版本装，不能 @latest：否则同一壳版本会出现
+# 「在线装新/旧、离线带另一个」的错位，而版本号看上去一样。
+if grep -qF 'kernel-pin.txt' "$here/build-deb.sh" 2>/dev/null \
+   && grep -qF 'kernel-pin.txt' "$bootstrap" 2>/dev/null; then
+  say_ok "构建写入锁版本、bootstrap 按它安装（在线/离线同一颗内核）"
+else
+  say_bad "内核锁版本没有随包下发（在线路径会装 @latest，与离线包错位）"
+fi
+
 printf '\n语法检查\n'
 if bash -n "$start"; then say_ok "start-shell.sh 语法通过"; else say_bad "start-shell.sh 语法错误"; fi
 if bash -n "$bootstrap"; then say_ok "bootstrap.sh 语法通过"; else say_bad "bootstrap.sh 语法错误"; fi

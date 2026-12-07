@@ -68,6 +68,16 @@ mkdir -p "$APP_DIR"
 say "复制壳代码…"
 cp -r "$ROOT/src"          "$APP_DIR/src"
 cp -r "$ROOT/tools"        "$APP_DIR/tools"
+
+# 内核锁版本随包下发：bootstrap 在线安装时按它装，而不是 @latest。
+# 否则同一个壳版本会出现「在线装 rc 线、离线带 alpha 线」的错位，
+# 而用户看到的版本号完全一样。
+KERNEL_PIN="$(node -p "require('$ROOT/upstream.lock.json').kernel.version" 2>/dev/null \
+  || sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/upstream.lock.json" | head -1)"
+[ -n "$KERNEL_PIN" ] || err "读不到 upstream.lock.json 的 kernel.version"
+printf '%s\n' "$KERNEL_PIN" > "$APP_DIR/tools/kernel-pin.txt"
+chmod 0644 "$APP_DIR/tools/kernel-pin.txt"
+say "内核锁版本：$KERNEL_PIN"
 cp -r "$ROOT/assets"       "$APP_DIR/assets"
 # renderer/ is the shell's own static documents (loading/error pages served
 # over the dsh-app://shell/ scheme). It ships with the shell code so the
@@ -139,24 +149,73 @@ if [ "$OFFLINE" -eq 1 ]; then
     -o "$RT_DIR/SHASUMS256.electron.$ELECTRON_VER.txt" 2>/dev/null \
     || say "  ⚠ electron 的 SHASUMS256.txt 拉取失败，离线校验将跳过"
   chmod 0644 "$RT_DIR"/* 2>/dev/null
+
+  # 内嵌 dsh 内核：offline 包的「离线」必须包含内核，否则首启仍要联网 npm。
+  # 内核树由 `npm run bundle:kernel` 铺到 resources/kernel（用本机已装的内核
+  # 复制 + 剪裁，版本受 upstream.lock.json 约束）。缺了就直接报错 —— 不静默
+  # 打出一个「少内核的半离线包」，那种包要到用户双击时才暴露问题。
+  KERNEL_SRC_DIR="$ROOT/resources/kernel"
+  KERNEL_BIN_REL="node_modules/@deepseek-ai/dsh/lib/bin.js"
+  if [ ! -f "$KERNEL_SRC_DIR/$KERNEL_BIN_REL" ]; then
+    err "offline 打包需要内嵌 dsh 内核，但 $KERNEL_SRC_DIR 不完整。
+先铺内核（用本机已装的 dsh 复制 + 剪裁，不联网）：
+  npm run bundle:kernel
+或指定来源：
+  DSH_KERNEL_SRC=/path/to/@deepseek-ai/dsh npm run bundle:kernel"
+  fi
+  say "内嵌 dsh 内核…"
+  mkdir -p "$APP_DIR/resources"
+  cp -a "$KERNEL_SRC_DIR" "$APP_DIR/resources/kernel"
 fi
 
 # ── DEBIAN 控制文件 ─────────────────────────────────────────────────────
 say "写 DEBIAN/control…"
+# 运行时依赖：Electron 在 Linux 上的硬需求。
+#
+# 壳自身只是 JS + shell，但它跑在 Electron 上，而 Electron 是首启才下载的——
+# apt 在装包那一刻并不知道用户之后会拉起一个 Chromium。依赖不在这里声明，
+# 精简系统上的表现就是「装得上、双击起不来」，用户只看到缺 libgbm.so.1。
+# 名单 = README「本包声明的运行时依赖」+ Electron 33 ELF 里真实 NEEDED 的
+# libgbm1 / libasound2（libgtk-3-0 会传递拉起 atk/pango/cairo/cups/drm/
+# xkbcommon 等）。两处必须一致：下面打包完成后有断言，少一个就构建失败。
+#
+# 替代（`|`）不是凑数，是跨代差异：
+#   · libgtk-3-0 / libatspi2.0-0 / libasound2 在 Debian 13、Ubuntu 24.04 起
+#     改名为 *t64（time_t 64 位 ABI 迁移），老系统没有 t64 包；
+#   · 托盘指示器 UOS 20 / Debian 10 只有 libappindicator3-1，新系统用
+#     ayatana 分支。
+RUNTIME_DEPS="bash, curl | wget, tar, gzip, unzip, ca-certificates, \
+libgtk-3-0 | libgtk-3-0t64, libnotify4, libnss3, libxss1, libxtst6, \
+libatspi2.0-0 | libatspi2.0-0t64, libayatana-appindicator3-1 | libappindicator3-1, \
+libgbm1, libasound2 | libasound2t64, xdg-utils"
+
+# 推荐依赖（软）：zenity 是内核「原生目录选择器」在 Linux 上要拉起的二进制
+# （kdialog 为备选）。装上它，工作区选目录就是系统原生对话框；没装也不影响
+# 使用——壳会探测到缺失并切到应用内浏览模式（那条路必须自己站得住，见
+# src/shell-patch.js 的两面挂载）。所以这里是 Recommends 而不是 Depends：
+# 内网/离线机器 apt 拿不到 zenity 时能正常跳过，不会把包卡在依赖上。
+RECOMMENDED_DEPS="zenity"
+
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: $PKG_NAME
 Version: $VERSION
 Section: devel
 Priority: optional
 Architecture: $DEB_ARCH
-Depends: bash, curl | wget, tar, gzip, unzip, ca-certificates
+Depends: $RUNTIME_DEPS
+Recommends: $RECOMMENDED_DEPS
 Maintainer: DeepSeek Harness Desktop Community <noreply@example.com>
 Description: DeepSeek Harness 桌面壳（Deepin / UOS / Linux $NODE_ARCH_LABEL）
  面向 Deepin / UOS / Linux $NODE_ARCH_LABEL 的 DeepSeek Harness 桌面壳。
  把命令行 agent 运行时 dsh 包进 Electron 窗口，双击即用。
  .
- 本包只包含壳代码（约 1MB）。Electron、Node 与 dsh 内核在首次
- 启动时按需下载（国内镜像优先），见 tools/bootstrap.sh。
+$(if [ "$OFFLINE" -eq 1 ]; then
+  printf '%s\n' " 本包自带 Electron、Node 与 dsh 内核（含剪裁后的依赖树），装完即可" \
+                " 离线使用，首启不需要任何下载。"
+else
+  printf '%s\n' " 本包只包含壳代码（约 1MB）。Electron、Node 与 dsh 内核在首次" \
+                " 启动时按需下载（国内镜像优先），见 tools/bootstrap.sh。"
+fi)
 Homepage: https://github.com/westanke/dsh-desktop-deepin
 EOF
 
@@ -219,6 +278,46 @@ say "打包 $DEB_FILE …"
 # 「对成员 control.tar.zst 使用了未知的压缩」。gzip 是所有 dpkg 版本的最小公约数，
 # 壳才 ~100KB，压缩率差异可忽略。
 dpkg-deb --build -Zgzip --root-owner-group "$STAGE" "$DEB_FILE" || err "dpkg-deb 打包失败"
+
+# ── 断言：产物 control 里必须真的声明了运行时/推荐依赖 ─────────────────
+# 此前 README 列了 8 个图形库，control 却只有 bash/curl/tar/gzip/unzip/
+# ca-certificates —— 文档与产物长期不一致，而且没人发现：包能装、卸载也
+# 正常，只有首启拉起 Electron 时才在用户机器上炸。所以断言放在**打包产物**
+# 上而不是源码字符串上：读的是 dpkg-deb -f 的输出，改 heredoc、改变量都
+# 绕不过去。
+#
+# 硬软都断言，是因为两类各有自己的漏法：Depends 漏了是启动失败，Recommends
+# 漏了是用户永远只能拿到降级交互（比如这里漏了 zenity，原生目录选择器就
+# 永远不会被选中），而两种漏法都不会让构建自己报错。
+assert_deb_field_has() {
+  local field="$1"; shift
+  local value norm missing="" p
+  value="$(dpkg-deb -f "$DEB_FILE" "$field" 2>/dev/null || true)"
+  # 归一化：把逗号和 `|` 都变成空格并压缩，之后按「 token 」匹配。
+  norm=" $(printf '%s' "$value" | tr -s ',|' ' ' | tr -s ' ') "
+  for p in "$@"; do
+    case "$norm" in *" $p "*) ;; *) missing="$missing $p" ;; esac
+  done
+  [ -z "$missing" ] || err "$field 缺少：$missing
+（改 tools/build-deb.sh 的 RUNTIME_DEPS / RECOMMENDED_DEPS，并同步 README）"
+}
+
+assert_deb_field_has Depends bash curl wget tar gzip unzip ca-certificates \
+  libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
+  libatspi2.0-0 libayatana-appindicator3-1 libgbm1 libasound2 xdg-utils
+assert_deb_field_has Recommends zenity
+
+# offline 包必须真的把内核打进去了 —— 这是「全离线」的硬条件，
+# 不靠命令行上有没有加 --offline 来判断，而是看产物里有没有入口文件。
+# 注意不能用 `grep -q`：它命中即关管道，dpkg-deb 的 tar 会因 SIGPIPE 被判
+# 失败（本脚本开头就吃过这个亏），在 pipefail 下会变成一次假的「找不到」。
+# 故这里用 `grep -F … >/dev/null`，让 grep 读完全部输入。
+if [ "$OFFLINE" -eq 1 ]; then
+  if ! dpkg-deb -c "$DEB_FILE" \
+       | grep -F "opt/$PKG_NAME/resources/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js" >/dev/null; then
+    err "offline 包内找不到内核入口（resources/kernel 没打进去）"
+  fi
+fi
 
 # ── 报告 ───────────────────────────────────────────────────────────────
 SIZE=$(du -h "$DEB_FILE" | cut -f1)

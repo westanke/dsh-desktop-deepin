@@ -22,7 +22,12 @@ import { KernelSupervisor } from './kernel-supervisor.js'
 // yet installed (e.g. a hand-picked install layout missing `renderer/`).
 import { errorPageHtml, loadingPageHtml } from './loading-page.js'
 import { getConfig, isInstalledLaunch } from './config.js'
-import { buildKernelArgs, buildKernelEnv, isSupportedNodeVersion } from './kernel-runtime.js'
+import {
+  MIN_NODE_VERSION,
+  buildKernelArgs,
+  buildKernelEnv,
+  isSupportedNodeVersion,
+} from './kernel-runtime.js'
 import { readLoginShellEnvironment, resolveLoginShellConfig } from './login-shell-environment.js'
 import { COMMAND_NAME, describeCommand, installCommand, reclaimLegacyCommands, uninstallCommand } from './cli-command.js'
 import { familyMarkerEnv, markerValueFor, reapOrphans } from './orphan-reaper.js'
@@ -1052,7 +1057,7 @@ async function startKernel() {
     // process is already running on, so `process.version` is exactly the version to check.
     if (runElectronAsNode && !isSupportedNodeVersion(process.version)) {
       throw new Error(
-        `The kernel needs Node 22.15.0 or newer; this build of Electron provides ${process.version}.`,
+        `The kernel needs Node ${MIN_NODE_VERSION.major}.${MIN_NODE_VERSION.minor}.${MIN_NODE_VERSION.patch} or newer; this build of Electron provides ${process.version}.`,
       )
     }
   }

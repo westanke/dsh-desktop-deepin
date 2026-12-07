@@ -42,7 +42,7 @@ export function runtimeDir(home = homedir()) {
  *
  * @type {string}
  */
-export const DEFAULT_NODE_VERSION = 'v24.19.0'
+export const DEFAULT_NODE_VERSION = 'v24.23.0'
 
 /**
  * The Electron version to fetch when none is usable.

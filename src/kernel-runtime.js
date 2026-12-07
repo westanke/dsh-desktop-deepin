@@ -11,11 +11,14 @@
 /**
  * Minimum Node version the kernel runs on.
  *
- * The kernel reaches for `zlib.createZstdDecompress`, which does not exist before
- * 22.15.0 — on an older runtime it fails at an unrelated-looking place, long after
- * launch, so the check belongs up front where the error can name the real cause.
+ * Kernel 0.2.3 declares `engines: ^24.22.3 || >=26.13.1`. The shell takes >=24.23 as
+ * the safe floor for the 24 line (24.22.0~24.22.2 satisfy neither the major nor the
+ * patch constraint), and the check stays a simple "at least this" so a future 26.x
+ * is not refused by the launcher before the kernel can speak for itself. Running the
+ * kernel on something older fails at an unrelated-looking place long after launch, so
+ * the check belongs up front where the error can name the real cause.
  */
-export const MIN_NODE_VERSION = Object.freeze({ major: 22, minor: 15, patch: 0 })
+export const MIN_NODE_VERSION = Object.freeze({ major: 24, minor: 23, patch: 0 })
 
 /**
  * Directories a macOS GUI app does not inherit when launched from Finder or the
@@ -53,7 +56,7 @@ export function withMacGuiPath(pathValue, platform) {
 /**
  * Parses a `process.version` string into comparable numbers.
  *
- * @param {string} version - e.g. `v22.15.0`
+ * @param {string} version - e.g. `v24.23.0`
  * @returns {{major: number, minor: number, patch: number} | null}
  */
 export function parseNodeVersion(version) {
@@ -69,7 +72,7 @@ export function parseNodeVersion(version) {
 /**
  * Whether `version` is new enough to run the kernel.
  *
- * @param {string} version - e.g. `v22.15.0`
+ * @param {string} version - e.g. `v24.23.0`
  * @returns {boolean}
  */
 export function isSupportedNodeVersion(version) {

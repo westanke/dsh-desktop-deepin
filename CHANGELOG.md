@@ -6,6 +6,101 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 变更
+
+- **内核升到 `0.2.3-alpha.4`（官方最新 Release），包内 Node 同步升到
+  `v24.23.0`**。0.2.3 线把之前要靠第三方插件的能力收进了官方内核：插件页「连接器」
+  （官方连接器 + 自定义 MCP 服务器管理/探测）、官方 IM 插件、Office 原生预览、
+  语音输入/朗读、时间线、会话续跑等；alpha.4 额外加了 Environment（SSH 远端执行，
+  实验性）与会话续跑。代价是 engines 从 `>=24.9.0` 提到
+  **`^24.22.3 || >=26.13.1`**，所以 `bootstrap.sh` 的 `NODE_WANT` / `NODE_MIN`
+  与 `start-shell.sh` 的版本下限一起抬到 **24.23**（24 系列内取安全下限，
+  24.22.0~24.22.2 不满足内核），`package.json#engines` 与 CI 同步。直接依赖 90 → 98。
+- **在线安装路径改成按锁版本装（`tools/kernel-pin.txt`），不再 `@latest`**。
+  壳的内核版本由 `upstream.lock.json` 唯一决定；继续用 `@latest` 会让同一个壳版本
+  出现「在线装 rc 线、离线带 alpha 线」的错位，而用户看到的版本号完全一样。
+  构建时把 `kernel.version` 写进包内，`bootstrap.sh` 有它就用它，从源码直接跑
+  （没有该文件）时才退回 `@latest`。`check-runtime-paths.sh` 加一条断言钉住
+  两侧都认这个文件。
+- **`bundle-kernel.js` 支持 hoisted payload 根**：`--install-strategy=nested`
+  的自包含树实测膨胀到 2.1 GB；改用 `--install-strategy=hoisted` 的
+  `node_modules`（依赖是包的兄弟，也是 `install-kernel.js` 的布局）后为 814 MB，
+  剪裁后才适合入包。脚本现在两者都认（包目录 / payload 根），仍严格校验版本
+  与 `upstream.lock.json` 一致。
+- **默认插件清单清空：出包即纯官方内核，不预置任何第三方插件**。
+  `tools/install-plugins.sh` 的 `PLUGINS` 从当时的社区清单（`@xmanrui/dsh-im` /
+  `dsh-remote-bridge` / `dsh-armory` / `dshmarket`）改成空数组，并加了早退：
+  清单为空时 `check` 零副作用、`install` 不会因为「没有插件要装」而去下 pnpm。
+  理由是官方内核已自带日常能力（MCP：`dsh-mcp-client` / `dsh-mcp-manager` /
+  `dsh-mcp-resources` + `@modelcontextprotocol` SDK；终端、网页搜索/获取、
+  子智能体、会话/文件管理），而 IM 通道、远程桥、插件市场属于场景选择，
+  应交给部署方而不是默认塞进去。需要时把包名填回 `PLUGINS` 即可
+  （README 保留四个插件的用途与链接作参考）。
+- `upstream.lock.json` 删除 `shippedPlugins`（原本给 `kernel:install` 路径锁
+  `dshmarket`）。本仓的两个发布路径（online / offline deb）都不用它，删掉避免
+  另一条路径静默带出一个第三方插件。
+
+### 新增
+
+- **offline 包内嵌 dsh 内核，首启真正零下载**。此前 `*-offline-*.deb` 只带 Electron
+  与 Node，内核仍要首启 `npm install @deepseek-ai/dsh@latest`——离线机上等于没打。
+  现在 offline 包把内核树放在 `/opt/deepseek-harness-desktop/resources/kernel`
+  （`0.2.3-alpha.4`，剪裁后约 457 MB），`start-shell.sh` / `bootstrap.sh` /
+  `install-plugins.sh` 在**找不到系统 `dsh`** 时回落到它；系统里已有能跑的
+  `dsh` 仍然优先（用户可控、跟系统更新走）。自带内核不会被回填进
+  `launcher.systemDsh`——它是包的一部分，卸包后不该在用户配置里留一条死路径。
+- **`npm run bundle:kernel`**（`tools/bundle-kernel.js`）：把本机已装的内核树复制
+  进 `resources/kernel` 并剪裁（复用 `prune-kernel.js` 的口径：源码/映射/文档/
+  异平台 prebuild）。**不走网络**：内核版本必须与 `upstream.lock.json` 完全一致，
+  源可用 `DSH_KERNEL_SRC` 指定；铺完写 `BUNDLE.json` 记录版本、integrity 与目标
+  架构。剪裁实测：铺开 814 MB → 剪裁后 457 MB（14983 个文件）。
+- 内核锁从 `0.2.0-rc.2` 升到 **`0.2.3-alpha.4`**（`upstream.lock.json`，sha512 来自
+  registry）。它在 `node-pty` 上用的是 N-API prebuild（`prebuilds/linux-x64`），
+  ABI 跨 Node 24 的小版本稳定；内核 `engines` 要求 `^24.22.3 || >=26.13.1`，
+  这就是包内 Node 一并抬到 24.23 的原因。
+
+### 修复
+
+- **offline 包解包运行时后仍去联网下载（离线机上必挂）**。`install_node` /
+  `install_electron` 解包内置压缩包成功后，用 `locate "$RUNTIME_DIR"/node-*...`
+  单参数调用取回路径；而 `locate` 的签名是 `(配置值, 命令名, 候选...)`，第二个
+  参数缺失在 `set -u` 下直接报「$2: 未绑定的变量」，命令替换返回空 → 判为
+  「没装好」→ 回退到镜像下载。症状非常误导：日志里明明写着
+  「✅ 离线内置运行时已就位」，紧接着却是「所有镜像都下载失败」。现在解包后
+  直接用定路径回填（`node-${NODE_WANT}-linux-$(arch_label)/bin/node`、
+  `electron-${ELECTRON_WANT}/electron`），并在 `check-runtime-paths.sh` 里加
+  一条断言钉住这个行为。
+- **deb 现在真的声明了 Electron 的运行时依赖，并有产物级断言守住它**。
+  `tools/build-deb.sh` 的 `Depends` 此前只有 `bash, curl|wget, tar, gzip,
+  unzip, ca-certificates`，而 README 自 0.2.x 起就写着「本包声明的运行时依赖：
+  libgtk-3-0 …」——两处长期不一致，且一直没人发现：包能装、能卸，只有首启
+  拉起 Electron 时才在用户机器上炸。后果在精简系统上很具体：Electron 缺
+  `libgbm.so.1` / `libasound.so.2` 起不来，而 Electron 是首启才下载的，apt 在
+  装包那一刻根本不知道要补什么。
+  现在 `Depends` 补上 `libgtk-3-0 / libnotify4 / libnss3 / libxss1 / libxtst6 /
+  libatspi2.0-0 / libayatana-appindicator3-1 / libgbm1 / libasound2 / xdg-utils`，
+  并对跨代改名给出替代：`libgtk-3-0 | libgtk-3-0t64`、
+  `libatspi2.0-0 | libatspi2.0-0t64`、`libasound2 | libasound2t64`、
+  `libayatana-appindicator3-1 | libappindicator3-1`（UOS 20 / Debian 10 只有后者，
+  新系统才用 ayatana 分支）。`Recommends: zenity` 走软依赖：原生目录选择器
+  在 Linux 上要拉 zenity（kdialog 为备选），内网/离线机拿不到时必须能正常
+  跳过并落到应用内浏览模式，而不是把包卡在依赖上。
+
+### 工程
+
+- **打包产物依赖断言**：`build-deb.sh` 打完包后读 `dpkg-deb -f` 的 `Depends`
+  （不是源码字符串），归一化 `,` / `|` 后逐项核对上面那串包名，缺一个就构建失败。
+  这条口径从此由构建守，不再靠人记得同步 README；改 heredoc 或改变量都绕不过去。
+- README 的依赖清单同步为真实 `Depends`（含 `*t64` / appindicator 替代）。
+- **`build-deb.sh` 对 offline 产物断言内核入口存在**：`resources/kernel` 缺失时
+  直接报错停止（不再静默打出「少内核的半离线包」），打完再核对 deb 内确有
+  `resources/kernel/.../lib/bin.js`。这里不能用 `grep -q`——它命中即关管道，
+  `dpkg-deb` 的 tar 会因 SIGPIPE 被判失败（假红），改用 `grep -F … >/dev/null`。
+- **`check-runtime-paths.sh` 新增断言**：`start-shell.sh` / `bootstrap.sh` /
+  `install-plugins.sh` 必须认同一条自带内核路径、`build-deb.sh` 必须把它打进
+  offline 包、自带内核不得被写死进用户配置。三者任一漂移，离线包的表现就是
+  「装了却还在联网下内核」。
+
 ## [0.2.25] — 2026-12-07
 
 ### 修复

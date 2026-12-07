@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
-# 默认插件安装：随运行时自举一并装好，开箱即用。
+# 可选插件安装器。**默认清单为空 = 纯官方内核，不预置任何第三方插件。**
 #
 # 用法：
-#   bash tools/install-plugins.sh            # 检测 + 补装缺失的
+#   bash tools/install-plugins.sh            # 检测 + 补装 PLUGINS 里缺失的
 #   bash tools/install-plugins.sh force      # 无视已装，强制全部重装
+#   bash tools/install-plugins.sh check      # 只查不装（启动时用，零副作用）
+#
+# 为什么默认空：
+# - 官方内核自带日常要用的能力：MCP（dsh-mcp-client / dsh-mcp-manager /
+#   dsh-mcp-resources + @modelcontextprotocol SDK）、终端、网页搜索/获取、
+#   子智能体、会话与文件管理；实验特性在插件页开关，不必装包。
+# - 第三方插件是「场景选择」而不是「开箱必需」：IM 通道、远程桥、插件市场
+#   都会扩大安全面与维护面，应由部署方按机器决定，不该默认塞给所有人。
+# - 空清单还有一个实际好处：postinst 与首启都不会去碰 npm/pnpm。
 #
 # 设计：
 # - 幂等：用 `dsh plugin list` 查重，已装的跳过（force 除外）
@@ -23,6 +32,26 @@ say()  { printf '%s\n' "$*"; }
 ok()   { printf '  ✅ %s\n' "$*"; }
 bad()  { printf '  ❌ %s\n' "$*"; }
 info() { printf '  · %s\n' "$*"; }
+
+# ── 插件清单（npm 真实包名）────────────────────────────────────────────
+# 默认空：出包即纯官方内核，不预置第三方插件。需要时把包名填进来，例如：
+#   PLUGINS=("dshmarket" "dsh-armory")
+# 包名特例：插件市场在 npm 上叫 dshmarket（无连字符）；IM 那个是 scoped 的
+# @xmanrui/dsh-im；MCP/技能/专家/插件统一管理用 dsh-armory（取代
+# dsh-mcp-panel）。安装命令：dsh plugin --profile web add <包名>
+# （--profile 是必填全局选项，且必须跟在 plugin 之后）。
+#
+# 位置刻意放在最前：空清单时连内核都不用找、pnpm 更不会碰，check 才能做到
+# 真正的零副作用（start-shell.sh 每次启动都会调它，必须快且安静）。
+PLUGINS=()
+if [ "${#PLUGINS[@]}" -eq 0 ]; then
+  if [ "$FORCE" != "check" ]; then
+    say "默认插件清单为空（纯官方内核，不预置第三方插件）。"
+    say "如需安装：把包名填进本脚本的 PLUGINS，或手工执行"
+    say "  dsh plugin --profile web add <包名>"
+  fi
+  exit 0
+fi
 
 # ── PATH 自救 + 内核真伪判据 ──────────────────────────────────────────
 # 桌面壳会把「启动壳自己」的命令发布成 ~/.local/bin/dsh（见 src/cli-command.js），
@@ -81,6 +110,14 @@ for c in "${DSH_KERNEL_BIN:-}" "$(command -v dsh 2>/dev/null)" \
          "${HOME}/.config/dsh-desktop/bin-shims/dsh"; do
   [ -n "$c" ] && [ -x "$c" ] && ! is_desktop_shell_shim "$c" && { DSH_BIN="$c"; break; }
 done
+
+# 包内自带内核（offline deb 的 resources/kernel）：与 start-shell.sh /
+# bootstrap.sh 同一口径。没有它，只有自带内核的机器上本脚本会说「未找到 dsh」，
+# 即使部署方填了 PLUGINS 也无法安装。
+if [ -z "$DSH_BIN" ]; then
+  kb="$SHELL_DIR/resources/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js"
+  [ -f "$kb" ] && DSH_BIN="$kb"
+fi
 if [ -z "$DSH_BIN" ]; then
   say "未找到 dsh，跳过默认插件安装（内核装好后会再触发）。"
   exit 0
@@ -170,16 +207,6 @@ ensure_pnpm() {
 
 # 注意：ensure_pnpm 的「调用」放在下面清单/查重定义之后——check 模式是纯查询，
 # 不该因为缺 pnpm 就触发下载（启动时每次调用必须是零副作用、快速返回）。
-
-# ── 默认插件清单（npm 真实包名）──────────────────────────────────────────
-# 注意：dsh-market 在 npm 上的包名是无连字符的 dshmarket；
-# dsh-im 的 npm 包名是 scoped 的 @xmanrui/dsh-im。
-# dsh-remote-bridge 自 0.2.18 起取代 dsh-pocket-relay：两者都做远程访问，
-# 但前者是本项目自研并持续维护的那一个（用户侧已计划卸载 pocket-relay）。
-# dsh-armory 取代 dsh-mcp-panel：MCP 面板只是它的一部分，它还统一管理
-# 技能、专家和插件；旧用户机器上的 dsh-mcp-panel 不再补装，也不主动卸载。
-# 安装命令：dsh plugin --profile web add <包名>（--profile 是必填全局选项）。
-PLUGINS=("@xmanrui/dsh-im" dsh-remote-bridge dsh-armory dshmarket)
 
 # 已装清单（一次查询，循环里查子串）。
 # 语序实测：`dsh plugin --profile web ...` 正确（--profile 跟在 plugin 后）；

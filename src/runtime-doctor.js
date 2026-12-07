@@ -20,7 +20,7 @@ import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
 /**
- * The kernel needs `zlib.createZstdDecompress`, which landed in Node 22.15.
+ * Kernel 0.2.3 declares `engines: ^24.22.3 || >=26.13.1`; the shell's floor is 24.23.
  * Anything older fails at import time with an error that says nothing about
  * versions, so the check is explicit.
  */
