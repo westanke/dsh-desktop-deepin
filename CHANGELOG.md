@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.25] — 2026-12-07
+
 ### 修复
 
 - **整页跳转不再顶掉唯一的应用窗口**
