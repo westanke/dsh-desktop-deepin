@@ -46,7 +46,7 @@ export function nodeBinaryName(platform) {
  * Official Windows zips put `node.exe` at the folder root; the unix tarballs
  * put it at `bin/node`.
  *
- * @param {string} archive - e.g. `node-v22.22.0-darwin-arm64.tar.gz`
+ * @param {string} archive - e.g. `node-v24.23.0-darwin-arm64.tar.gz`
  * @returns {string}
  */
 export function nodeArchiveBinaryPath(archive) {

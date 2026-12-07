@@ -24,7 +24,7 @@ import { delimiter, join } from 'node:path'
  * Anything older fails at import time with an error that says nothing about
  * versions, so the check is explicit.
  */
-export const MIN_NODE_VERSION = [22, 15, 0]
+export const MIN_NODE_VERSION = [24, 23, 0]
 
 /**
  * The Electron major the shell was developed and tested against. Newer majors

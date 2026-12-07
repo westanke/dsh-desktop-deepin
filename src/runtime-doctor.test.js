@@ -48,17 +48,17 @@ describe('parseVersion', () => {
 
 describe('meetsMinimum', () => {
   it('accepts an equal version', () => {
-    assert.equal(meetsMinimum([22, 15, 0], MIN_NODE_VERSION), true)
+    assert.equal(meetsMinimum([...MIN_NODE_VERSION], MIN_NODE_VERSION), true)
   })
 
   it('accepts anything newer, including a higher minor or major', () => {
-    assert.equal(meetsMinimum([22, 15, 1], MIN_NODE_VERSION), true)
-    assert.equal(meetsMinimum([23, 0, 0], MIN_NODE_VERSION), true)
-    assert.equal(meetsMinimum([24, 19, 0], MIN_NODE_VERSION), true)
+    assert.equal(meetsMinimum([24, 23, 1], MIN_NODE_VERSION), true)
+    assert.equal(meetsMinimum([25, 0, 0], MIN_NODE_VERSION), true)
+    assert.equal(meetsMinimum([26, 14, 0], MIN_NODE_VERSION), true)
   })
 
-  it('rejects 22.14 — the version that broke zstd', () => {
-    assert.equal(meetsMinimum([22, 14, 9], MIN_NODE_VERSION), false)
+  it('rejects 24.22.2 — below the shell floor even though 24.22.3 is in engines', () => {
+    assert.equal(meetsMinimum([24, 22, 2], MIN_NODE_VERSION), false)
   })
 
   it('rejects a lower major', () => {
@@ -127,7 +127,7 @@ describe('detectRuntime', () => {
     exists: existsOnly([join('/usr/bin', 'electron'), join('/usr/bin', 'node'), join('/usr/bin', 'dsh')]),
     runVersion: versionsOf({
       [join('/usr/bin', 'electron')]: 'v33.3.0',
-      [join('/usr/bin', 'node')]: 'v24.19.0',
+      [join('/usr/bin', 'node')]: 'v24.23.0',
       [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
     }),
     pathValue: '/usr/bin',
@@ -147,13 +147,13 @@ describe('detectRuntime', () => {
     assert.deepEqual(report.missing.sort(), ['dsh', 'electron'])
   })
 
-  it('treats Node 22.14 as missing, not merely old', () => {
+  it('treats Node 24.22.2 as missing, not merely old', () => {
     const report = detectRuntime({
       ...happy,
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: 'v33.3.0',
-        [join('/usr/bin', 'node')]: 'v22.14.0',
+        [join('/usr/bin', 'node')]: 'v24.22.2',
         [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
       }),
     })
@@ -167,7 +167,7 @@ describe('detectRuntime', () => {
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: 'v44.0.0',
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
       }),
     })
@@ -180,7 +180,7 @@ describe('detectRuntime', () => {
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: `v${MIN_ELECTRON_MAJOR - 1}.0.0`,
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
       }),
     })
@@ -193,7 +193,7 @@ describe('detectRuntime', () => {
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: 'v33.3.0',
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
       }),
     })
@@ -209,7 +209,7 @@ describe('detectRuntime', () => {
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: WANTED_ELECTRON_VERSION,
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
       }),
     })
@@ -223,7 +223,7 @@ describe('detectRuntime', () => {
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: 'v99.0.0',
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         [join('/usr/bin', 'dsh')]: '0.2.0-rc.1',
       }),
     })
@@ -237,7 +237,7 @@ describe('detectRuntime', () => {
       platform: 'linux',
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: 'v33.3.0',
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         [join('/usr/bin', 'dsh')]: '9.9.9',
       }),
     })
@@ -250,7 +250,7 @@ describe('detectRuntime', () => {
       exists: existsOnly(['/custom/dsh', join('/usr/bin', 'electron'), join('/usr/bin', 'node')]),
       runVersion: versionsOf({
         [join('/usr/bin', 'electron')]: 'v33.3.0',
-        [join('/usr/bin', 'node')]: 'v24.19.0',
+        [join('/usr/bin', 'node')]: 'v24.23.0',
         '/custom/dsh': '0.2.0-rc.1',
       }),
       configured: { systemDsh: '/custom/dsh' },
@@ -278,7 +278,7 @@ describe('formatReport', () => {
     const report = detectRuntime({
       platform: 'linux',
       exists: existsOnly([join('/usr/bin', 'node')]),
-      runVersion: versionsOf({ [join('/usr/bin', 'node')]: 'v24.19.0' }),
+      runVersion: versionsOf({ [join('/usr/bin', 'node')]: 'v24.23.0' }),
       pathValue: '/usr/bin',
     })
     const lines = formatReport(report)
