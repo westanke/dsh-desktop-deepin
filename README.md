@@ -516,7 +516,7 @@ dsh: skipping profile bundle "xxx"    ← 哪个插件没加载，看得见
 | `homeSubdir` | 路径 | `DSH_HOME` 的位置。**支持 `~` 展开**（`~/.dsh` → `/home/你/.dsh`）；相对路径则拼在 `userDataDir` 下。**它决定的是「默认那一家」**——此外还能登记更多 Home 并随时切换，见《[多个内核 Home](#多个内核-home可选切换)》 |
 | `profile` | `web` 等 | 启动 profile |
 | `noOpen` | `true`/`false` | `true` 表示不让 dsh 自己开浏览器，由壳加载页面 |
-| `directoryPicker` | `auto`/`browse`/`native` | `auto` 时：Linux 上有 zenity 或 kdialog 就用原生对话框，两者都没有则自动降级为浏览模式 |
+| `directoryPicker` | `auto`/`browse`/`native` | `auto` 时：Linux 上有 zenity 或 kdialog 就用原生对话框，两者都没有则自动降级为浏览模式。内核 0.2.3 起槽位占位者在自适应选择器里，`browse` 的“钉死”会被忽略，以免「添加工作区」消失（内核自己会在缺 helper 时选 browse） |
 | `exitPolicy` | `ask-always`/`ask-if-busy`/`never` | 退出确认策略。默认 `ask-always` 最保守（本壳无法像官方那样精确查询 Host 任务，故取保守档） |
 
 > `homeSubdir` 的 `~` 展开是必须的：Node 的 `path.isAbsolute('~/.dsh')` 返回 **false**，
@@ -638,28 +638,26 @@ bash tools/bootstrap.sh install
 症状：侧栏「工作区」标题右边只有搜索和视图选项两个图标，找不到「添加工作区」；
 终端里也没有任何报错——因为入口**根本没渲染**，不是点击失败。
 
-原因：在 Linux 上没有 `zenity` / `kdialog` 时，本壳会把内核的
-`dsh-host-directory-picker-auto` 换成浏览模式。而一个目录选择器交互由**两个**
-Loader entry 组成——Host 后端（提供 `ctx.directoryPicker`）和客户端 surface（占用
-`sidebar.workspaces.directoryFlow` / `conversation.hero.workspace.directoryFlow` 槽位）。
-只挂后端的话，槽位没有占位者，`directoryFlowAvailable` 为 false，侧栏的「+」和
-新会话页的目录流都不会渲染。
+原因分两代，壳现在两代都认：
 
-修复版会成对插入这两行，升级即可。如果暂时不能升级，可以手工补一行：
-编辑 `<用户数据目录>/shell.patch.yml`（一般在
-`~/.local/share/dsh-desktop/data-shell/shell.patch.yml`），在 `insert:` 列表里
-补上客户端 surface 那一行后重启：
+- **内核 ≤ 0.2.2**：browse 模式的客户端 surface 自己占 `directoryFlow` 槽位。
+  只插 Host 后端会丢按钮——0.2.21 起已改成后端 + 客户端成对插入。
+- **内核 ≥ 0.2.3**：槽位的唯一占位者搬进了
+  `dsh-host-directory-picker-auto` 的**客户端半**。此时若壳照旧禁用 auto 行再插
+  browse 两半，等于把唯一会填槽位的插件禁用，按钮仍然消失——插进去的 browse
+  客户端半只注册组件工厂，不再占槽位。用户层补丁也救不回来：壳的 `--patch`
+  覆盖层在合并顺序最末，禁用是它加上的，前层无法撤销。
 
-```yaml
-- insert:
-    - id: 'shell-directory-picker'
-      name: '@deepseek-ai/dsh-host-directory-picker-browse'
-    - id: 'shell-directory-picker-surface'
-      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
-```
+壳现在启动时读内核的
+`node_modules/@deepseek-ai/dsh-host-directory-picker-auto/lib/client.js`：包含
+`sidebar.workspaces.directoryFlow` 就判定为新架构，**不再禁用 auto 行**，目录
+选择交给内核自决（没有 `zenity`/`kdialog` 时内核会自动用应用内浏览对话框）。
+判据是架构而不是版本号，内核升级不必跟着改壳；旧内核仍走原来的成对插入。
 
-另一条更省事的路：装上 `zenity` 或 `kdialog`（`sudo apt install zenity`），
-本壳就会走原生对话框，不再替换内核那一行。
+如果还在旧壳上遇到这个问题：升级壳，或把 `kernel.directoryPicker` 临时设为
+`"native"`（= 壳不插手），或装上 `zenity`（`sudo apt install zenity`）。
+**不要**再手工往 `shell.patch.yml` 里补 browse 两半——0.2.3 下那样做会再次
+禁用 auto 行，按钮仍然不出现。
 
 #### 界面越用越卡
 

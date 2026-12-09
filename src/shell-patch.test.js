@@ -79,6 +79,22 @@ describe('buildShellPatch', () => {
     assert.equal(new Set(ids).size, ids.length, 'each inserted row needs its own id')
   })
 
+  it('leaves the kernel auto row enabled when the kernel owns the directoryFlow slots', () => {
+    // Kernel 0.2.3 moved the only occupant of `directoryFlow` into the auto row's
+    // client half. Disabling that row to pin browse would remove the "添加工作区"
+    // entry; the shell must let the kernel decide instead.
+    const entries = buildShellPatch({
+      useBrowseDirectoryPicker: true,
+      kernelAutoOwnsDirectoryFlow: true,
+      enableSidebarBrowser: true,
+    })
+    assert.deepEqual(
+      entries.map((entry) => entry.id),
+      ['ui-sidebar-browser'],
+      'no directory-picker disable/insert pair may be emitted',
+    )
+  })
+
   it('guards the disable with the implementation it was written against', () => {
     const [disable] = buildShellPatch({ useBrowseDirectoryPicker: true })
     // If upstream replaces the implementation, this entry should stop matching rather

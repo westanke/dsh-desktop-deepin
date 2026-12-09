@@ -19,8 +19,8 @@
  * @module directory-picker
  */
 
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 /**
  * The external helpers Electron's native folder dialog depends on, in the
@@ -29,6 +29,71 @@ import { join } from 'node:path'
  * @type {readonly string[]}
  */
 export const LINUX_PICKER_HELPERS = Object.freeze(['zenity', 'kdialog'])
+
+/**
+ * The slot the kernel's adaptive directory picker occupies when its client half is the
+ * one responsible for the "add workspace" entry.
+ *
+ * Kernel 0.2.3 moved this occupancy from `dsh-client-ui-directory-picker-browse` into
+ * `dsh-host-directory-picker-auto`'s client half. The string is the architecture marker:
+ * its presence means disabling the `auto` row would remove the only occupant, so the
+ * shell must not disable it just to force browse mode.
+ *
+ * @type {string}
+ */
+export const DIRECTORY_FLOW_SLOT = 'sidebar.workspaces.directoryFlow'
+
+/**
+ * Whether the kernel's adaptive directory picker owns the `directoryFlow` slots itself.
+ *
+ * Detection is by reading the installed client, not by comparing version numbers: the
+ * architecture is what changes the shell's correct behaviour, and a version check would
+ * have to be updated on every upstream release (and would silently mis-handle backports).
+ *
+ * The package may be nested inside the `dsh` package (npm's default global layout) or
+ * hoisted beside it (the bundled kernel payload), so both layouts are checked. `binPath`
+ * is resolved through symlinks first: the system mode often points at a `dsh` shim whose
+ * real location is the `lib/bin.js` inside the package.
+ *
+ * Unreadable or missing files answer `false` — the caller then keeps the pre-0.2.3
+ * strategy. That can only happen on an install whose kernel was not found at all.
+ *
+ * @param {string} binPath - path to the kernel's `lib/bin.js` (or a symlink to it)
+ * @param {object} [options]
+ * @param {(path: string, encoding: 'utf8') => string} [options.read] - injectable reader
+ * @param {(path: string) => string} [options.realpath] - injectable symlink resolver
+ * @returns {boolean}
+ */
+export function kernelAutoOwnsDirectoryFlow(
+  binPath,
+  { read = readFileSync, realpath = realpathSync } = {},
+) {
+  let resolved = binPath
+  try {
+    resolved = realpath(binPath)
+  } catch {
+    // Keep the given path; the candidate walk below simply finds nothing.
+  }
+
+  const dshPackage = dirname(dirname(resolved))
+  const nodeModules = dirname(dirname(dshPackage))
+  const autoClient = ['@deepseek-ai', 'dsh-host-directory-picker-auto', 'lib', 'client.js']
+
+  for (const file of [
+    // npm's global layout: dependencies nested inside the package that needs them.
+    join(dshPackage, 'node_modules', ...autoClient),
+    // Bundled/hoisted layout (and pnpm's symlinked global tree): siblings under
+    // the same `node_modules`.
+    join(nodeModules, ...autoClient),
+  ]) {
+    try {
+      if (read(file, 'utf8').includes(DIRECTORY_FLOW_SLOT)) return true
+    } catch {
+      // Try the next layout.
+    }
+  }
+  return false
+}
 
 /**
  * Splits a `PATH` value into candidate directories, dropping empty entries.

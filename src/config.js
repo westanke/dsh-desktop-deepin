@@ -76,7 +76,9 @@ const DEFAULTS = {
     noOpen: true,
     // 'auto' mirrors the official shell: use the native folder dialog, unless
     // Linux has neither zenity nor kdialog, in which case browse mode is used.
-    // 'browse' and 'native' pin the choice for debugging.
+    // 'browse' and 'native' pin the choice for debugging. On kernel 0.2.3+ the
+    // adaptive picker owns the workspace slots, so a browse pin is ignored: disabling
+    // that row would take the only occupant with it (see shell-patch.js).
     directoryPicker: 'auto',
     // How to behave when quitting might interrupt work. The official shell asks
     // its Host over a private channel; this shell has no such channel, so the

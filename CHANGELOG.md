@@ -61,6 +61,18 @@ All notable changes to this project are documented here. The format follows
 
 ### 修复
 
+- **内核 0.2.3 的目录选择器架构变化不再让「添加工作区」消失**。0.2.3 把
+  `directoryFlow` 槽位的唯一占位者搬进了
+  `dsh-host-directory-picker-auto` 的客户端半；壳原先在缺 `zenity`/`kdialog`
+  时禁用 auto 行、再插入 browse 两半，等于把唯一占位者禁掉——插进去的 browse
+  客户端半只注册组件工厂，不再占槽位，侧栏「＋」和新会话页入口因此不渲染。
+  现在壳启动时读内核的
+  `node_modules/@deepseek-ai/dsh-host-directory-picker-auto/lib/client.js`：
+  含 `sidebar.workspaces.directoryFlow` 即判定为新架构，不再钉死 browse，目录
+  选择交给内核自决（无 helper 时内核自动选 browse）。判据是架构而非版本号；
+  旧内核仍保持原来的成对插入。启动日志也会区分「PATH 探测」与「配置钉死」，
+  并说明新架构下钉死被忽略。排查记录见
+  `docs/新增工作区按钮丢失-排查与反馈-20261209.md`。
 - **offline 包解包运行时后仍去联网下载（离线机上必挂）**。`install_node` /
   `install_electron` 解包内置压缩包成功后，用 `locate "$RUNTIME_DIR"/node-*...`
   单参数调用取回路径；而 `locate` 的签名是 `(配置值, 命令名, 候选...)`，第二个

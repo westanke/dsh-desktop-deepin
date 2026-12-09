@@ -33,7 +33,10 @@ import { COMMAND_NAME, describeCommand, installCommand, reclaimLegacyCommands, u
 import { familyMarkerEnv, markerValueFor, reapOrphans } from './orphan-reaper.js'
 import { nodeBinaryName } from './node-runtime.js'
 import { httpProbe, waitForReady } from './readiness.js'
-import { shouldUseBrowsePicker } from './directory-picker.js'
+import {
+  kernelAutoOwnsDirectoryFlow,
+  shouldUseBrowsePicker,
+} from './directory-picker.js'
 import { buildAppMenuTemplate } from './app-menu.js'
 import { buildShellPatch, serialisePatch } from './shell-patch.js'
 import { writeConfigFile } from './config-file.js'
@@ -1110,18 +1113,37 @@ async function startKernel() {
   // Electron's native dialog shells out to one of them and silently does
   // nothing without it. An explicit `directoryPicker` override in config.json
   // wins over the probe.
+  const pickerMode = /** @type {'auto' | 'browse' | 'native'} */ (
+    getConfig().kernel?.directoryPicker ?? 'auto'
+  )
   const useBrowse = shouldUseBrowsePicker({
     platform: process.platform,
     pathValue: process.env.PATH ?? '',
-    mode: /** @type {'auto' | 'browse' | 'native'} */ (
-      getConfig().kernel?.directoryPicker ?? 'auto'
-    ),
+    mode: pickerMode,
   })
+
+  // Kernel 0.2.3 moved the only occupant of `directoryFlow` into the adaptive
+  // picker's client half. Pinning browse by disabling that row therefore removes
+  // the "添加工作区" entry; leave the row enabled and let the kernel choose.
+  const autoOwnsDirectoryFlow = useBrowse ? kernelAutoOwnsDirectoryFlow(binPath) : false
   if (useBrowse) {
-    console.log('directory picker: no zenity/kdialog on PATH, using browse mode')
+    if (autoOwnsDirectoryFlow) {
+      console.log(
+        pickerMode === 'browse'
+          ? 'directory picker: browse pinned in config, but the kernel auto row owns the workspace slots; leaving it enabled (kernel decides)'
+          : 'directory picker: no zenity/kdialog on PATH; kernel auto row owns the workspace slots, leaving it enabled (kernel resolves to browse)',
+      )
+    } else {
+      console.log(
+        pickerMode === 'browse'
+          ? 'directory picker: browse mode (pinned by kernel.directoryPicker)'
+          : 'directory picker: no zenity/kdialog on PATH, using browse mode',
+      )
+    }
   }
   const patchEntries = buildShellPatch({
     useBrowseDirectoryPicker: useBrowse,
+    kernelAutoOwnsDirectoryFlow: autoOwnsDirectoryFlow,
     enableSidebarBrowser: true,
     documentPreviewPageLines: 1500,
     // Links to anything that is not the DSH UI itself belong to the user's
