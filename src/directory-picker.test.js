@@ -7,11 +7,15 @@
  */
 
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { describe, it } from 'node:test'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
+  DIRECTORY_FLOW_SLOT,
   LINUX_PICKER_HELPERS,
   detectNativeDirectoryPicker,
+  kernelAutoOwnsDirectoryFlow,
   shouldUseBrowsePicker,
   splitPathEntries,
 } from './directory-picker.js'
@@ -123,5 +127,72 @@ describe('shouldUseBrowsePicker', () => {
       exists: existsOnly([]),
     })
     assert.equal(browse, false)
+  })
+})
+
+/**
+ * Builds a fake kernel tree with the given client-half layout.
+ *
+ * @param {object} [options]
+ * @param {'nested' | 'hoisted'} [options.layout]
+ * @param {string | null} [options.clientSource] - `null` omits the auto package
+ * @param {boolean} [options.symlinkBin]
+ * @returns {{root: string, bin: string}}
+ */
+function makeKernelTree({ layout = 'nested', clientSource = DIRECTORY_FLOW_SLOT, symlinkBin = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-picker-'))
+  const dshPackage = join(root, 'node_modules', '@deepseek-ai', 'dsh')
+  const bin = join(dshPackage, 'lib', 'bin.js')
+  mkdirSync(dirname(bin), { recursive: true })
+  writeFileSync(bin, '// kernel entry\n')
+
+  if (clientSource !== null) {
+    const clientDir =
+      layout === 'nested'
+        ? join(dshPackage, 'node_modules', '@deepseek-ai', 'dsh-host-directory-picker-auto', 'lib')
+        : join(root, 'node_modules', '@deepseek-ai', 'dsh-host-directory-picker-auto', 'lib')
+    mkdirSync(clientDir, { recursive: true })
+    writeFileSync(join(clientDir, 'client.js'), clientSource)
+  }
+
+  if (!symlinkBin) return { root, bin }
+  const link = join(root, 'dsh')
+  symlinkSync(bin, link)
+  return { root, bin: link }
+}
+
+describe('kernelAutoOwnsDirectoryFlow', () => {
+  it('detects the 0.2.3+ client half in the nested global layout', (t) => {
+    const { root, bin } = makeKernelTree({ layout: 'nested' })
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    assert.equal(kernelAutoOwnsDirectoryFlow(bin), true)
+  })
+
+  it('detects the 0.2.3+ client half in the bundled hoisted layout', (t) => {
+    const { root, bin } = makeKernelTree({ layout: 'hoisted' })
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    assert.equal(kernelAutoOwnsDirectoryFlow(bin), true)
+  })
+
+  it('resolves a symlinked `dsh` entry before looking for the package', (t) => {
+    const { root, bin } = makeKernelTree({ layout: 'nested', symlinkBin: true })
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    assert.equal(kernelAutoOwnsDirectoryFlow(bin), true)
+  })
+
+  it('answers false for the pre-0.2.3 client half (slots occupied elsewhere)', (t) => {
+    const { root, bin } = makeKernelTree({ clientSource: '// registers a component factory only\n' })
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    assert.equal(kernelAutoOwnsDirectoryFlow(bin), false)
+  })
+
+  it('answers false when the auto package is absent, rather than throwing', (t) => {
+    const { root, bin } = makeKernelTree({ clientSource: null })
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    assert.equal(kernelAutoOwnsDirectoryFlow(bin), false)
+  })
+
+  it('answers false for a kernel path that does not exist', () => {
+    assert.equal(kernelAutoOwnsDirectoryFlow('/nonexistent/kernel/lib/bin.js'), false)
   })
 })

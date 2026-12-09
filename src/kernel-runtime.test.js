@@ -22,10 +22,10 @@ describe('parseNodeVersion', () => {
 })
 
 describe('isSupportedNodeVersion', () => {
-  it('accepts the first version that has zstd support and anything newer', () => {
-    assert.equal(isSupportedNodeVersion('v22.15.0'), true)
-    assert.equal(isSupportedNodeVersion('v22.22.0'), true)
-    assert.equal(isSupportedNodeVersion('v24.18.0'), true)
+  it('accepts the first version that satisfies the 0.2.3 engines range', () => {
+    assert.equal(isSupportedNodeVersion('v24.23.0'), true)
+    assert.equal(isSupportedNodeVersion('v24.23.1'), true)
+    assert.equal(isSupportedNodeVersion('v26.13.1'), true)
   })
 
   it('rejects the Node bundled with older Electron', () => {
@@ -33,10 +33,12 @@ describe('isSupportedNodeVersion', () => {
     assert.equal(isSupportedNodeVersion('v20.18.3'), false)
   })
 
-  it('rejects the patch version just below the cutoff', () => {
-    // Off-by-one guard: 22.14.x looks close enough to pass a sloppy major-only check.
-    assert.equal(isSupportedNodeVersion('v22.14.0'), false)
-    assert.equal(isSupportedNodeVersion('v22.9.0'), false)
+  it('rejects every 24.x release below the cutoff', () => {
+    // Kernel 0.2.3 wants ^24.22.3; the shell rounds the floor up to 24.23 for the
+    // whole line, so 24.22.3 must not slip through a sloppy minor-only check.
+    assert.equal(isSupportedNodeVersion('v24.22.3'), false)
+    assert.equal(isSupportedNodeVersion('v24.18.0'), false)
+    assert.equal(isSupportedNodeVersion('v22.15.0'), false)
   })
 
   it('rejects unreadable version strings rather than assuming the best', () => {

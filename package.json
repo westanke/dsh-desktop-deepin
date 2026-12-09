@@ -19,7 +19,7 @@
     "url": "https://github.com/westanke"
   },
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=24.23.0"
   },
   "scripts": {
     "start": "electron .",
@@ -36,7 +36,8 @@
     "dist:linux": "npm run prepack:app && bash tools/build-deb.sh",
     "dist:linux:deb": "npm run dist:linux",
     "doctor": "node tools/doctor.js",
-    "doctor:install": "node tools/doctor.js --install"
+    "doctor:install": "node tools/doctor.js --install",
+    "bundle:kernel": "node tools/bundle-kernel.js"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

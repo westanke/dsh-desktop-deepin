@@ -39,6 +39,10 @@
  * @param {boolean} [options.useBrowseDirectoryPicker] - replace the auto-selected
  *   directory picker with the non-native one. The native picker crashes on Windows in the
  *   current kernel preview; this is a temporary workaround, not a preference.
+ * @param {boolean} [options.kernelAutoOwnsDirectoryFlow] - the kernel's adaptive picker
+ *   occupies the `directoryFlow` slots itself (kernel 0.2.3+). Disabling that row would
+ *   leave no occupant and hide the "添加工作区" entry, so the shell must not pin browse
+ *   this way; the kernel decides between native and browse on its own.
  * @param {boolean} [options.enableSidebarBrowser] - re-enable the sidebar browser tab.
  *   The web bundle disables it for browser tabs without a desktop shell; this shell has
  *   the native `<webview>` lease bridge, so the tab should be available.
@@ -53,6 +57,7 @@
  */
 export function buildShellPatch({
   useBrowseDirectoryPicker = false,
+  kernelAutoOwnsDirectoryFlow = false,
   enableSidebarBrowser = false,
   documentPreviewPageLines,
   openLinksInSystemBrowser = false,
@@ -103,10 +108,16 @@ export function buildShellPatch({
     })
   }
 
-  if (useBrowseDirectoryPicker) {
+  if (useBrowseDirectoryPicker && !kernelAutoOwnsDirectoryFlow) {
     // A row's `name` cannot be rewritten — supplying a different one makes the entry a
     // mismatch rather than an edit. Swapping an implementation therefore means disabling
     // the existing row and inserting a replacement.
+    //
+    // Only valid on kernels before 0.2.3. In 0.2.3+ the adaptive row's client half is
+    // the only occupant of `directoryFlow`; disabling it (as this branch does) would
+    // remove the "添加工作区" entry even though the inserted client half still exists —
+    // that one only registers a component factory now. `kernelAutoOwnsDirectoryFlow`
+    // is the guard the caller sets after reading the installed kernel.
     entries.push({
       id: 'directory-picker',
       name: '@deepseek-ai/dsh-host-directory-picker-auto',

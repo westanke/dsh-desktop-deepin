@@ -2,36 +2,28 @@
   "$comment": "The single source of truth for which kernel this shell bundles. Upstream is a developer preview that documents breaking changes between releases, so upgrading is an explicit commit — never something a rebuild does on its own. Do not repeat these values anywhere else; a second copy stays self-consistent right up until someone changes only one of them.",
   "kernel": {
     "name": "@deepseek-ai/dsh",
-    "version": "0.2.0-rc.2",
-    "integrity": "sha512-EAJ3gPNcVt/uv8X19PMm9NkVhWgT7xXNMk0UKCVm+IQ5rpSQOcsMUa0HWlnYYVybKMsccjcRB21vVVsaXQ6IdA==",
+    "version": "0.2.3-alpha.4",
+    "integrity": "sha512-3kGUvztI16kWRm0ThLscWnwH5fPRJeN2I0Ajue+hiTBZPNttctUuW64nP3NpHPELADD8OZG86e6qiyBvKkoIlA==",
     "bin": "node_modules/@deepseek-ai/dsh/lib/bin.js"
   },
   "nodeRuntime": {
     "$comment": "The kernel is bundled with the Node build it is published against, rather than being run on Electron's built-in Node. Those are different runtimes: the kernel's HMR plugin aborts startup under Electron-as-Node with '--expose-internals is required', and starts cleanly on this build with the same configuration. sha256 is the value published in https://nodejs.org/dist/<version>/SHASUMS256.txt.",
-    "version": "v22.22.0",
+    "version": "v24.23.0",
     "win-x64": {
-      "archive": "node-v22.22.0-win-x64.zip",
-      "sha256": "c97fa376d2becdc8863fcd3ca2dd9a83a9f3468ee7ccf7a6d076ec66a645c77a"
+      "archive": "node-v24.23.0-win-x64.zip",
+      "sha256": "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772"
     },
     "darwin-arm64": {
-      "archive": "node-v22.22.0-darwin-arm64.tar.gz",
-      "sha256": "5ed4db0fcf1eaf84d91ad12462631d73bf4576c1377e192d222e48026a902640"
+      "archive": "node-v24.23.0-darwin-arm64.tar.gz",
+      "sha256": "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6"
     },
     "darwin-x64": {
-      "archive": "node-v22.22.0-darwin-x64.tar.gz",
-      "sha256": "5ea50c9d6dea3dfa3abb66b2656f7a4e1c8cef23432b558d45fb538c7b5dedce"
+      "archive": "node-v24.23.0-darwin-x64.tar.gz",
+      "sha256": "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666"
     },
     "linux-x64": {
-      "archive": "node-v22.22.0-linux-x64.tar.gz",
-      "sha256": "c33c39ed9c80deddde77c960d00119918b9e352426fd604ba41638d6526a4744"
-    }
-  },
-  "shippedPlugins": {
-    "$comment": "Plugins installed into resources/kernel/node_modules/ at build time and registered into the user's profile on first launch. The kernel resolves bundles from either the install anchor (this directory) or the profile's node_modules, so the bundled copy is reachable from any user. integrity is the npm sha512 — install-kernel.js verifies it against package-lock.json, same as the kernel entry.",
-    "dshmarket": {
-      "version": "1.20.0",
-      "integrity": "sha512-JqbUuNpiOwYELMIqSs+zufFq3FxK7rA3SCoqpMfnHMajM0xO//aWhQEBKfrk8+k3uw6HTUlHSfufDH3m+Np21A==",
-      "description": "Visual plugin market inside DeepSeek Harness — browse, search, one-click install community plugins"
+      "archive": "node-v24.23.0-linux-x64.tar.gz",
+      "sha256": "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"
     }
   }
 }

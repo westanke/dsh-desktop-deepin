@@ -22,7 +22,7 @@
     "noOpen": true,
     "_comment_noOpen": "启动后是否不让 dsh 自己开浏览器。true 表示由壳自己加载页面，不抢默认浏览器。",
     "directoryPicker": "auto",
-    "_comment_directoryPicker": "目录选择器策略。auto=跟随官方逻辑（Linux 上有 zenity 或 kdialog 就用原生对话框，两者都没有则自动降级为浏览模式）；browse=强制浏览模式；native=强制原生对话框（无 zenity/kdialog 的 Linux 上会静默失效，仅调试用）。",
+    "_comment_directoryPicker": "目录选择器策略。auto=跟随官方逻辑（Linux 上有 zenity 或 kdialog 就用原生对话框，两者都没有则自动降级为浏览模式）；browse=强制浏览模式；native=强制原生对话框。内核 0.2.3 起工作区槽位的唯一占位者在自适应选择器里，壳会忽略 browse/native 的钉死，交给内核自决，以免「添加工作区」消失（无 zenity/kdialog 时内核自动选 browse）。",
     "exitPolicy": "ask-always",
     "_comment_exitPolicy": "退出确认策略。ask-always=每次退出都弹确认框（默认，因本壳无法像官方那样精确问 Host 是否有任务在跑，故取最保守档）；ask-if-busy=仅在页面观察到内核忙时才问（DOM 观察近似，非官方精确查询）；never=直接退出不询问。"
   },

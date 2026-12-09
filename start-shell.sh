@@ -5,7 +5,7 @@
 #       → 设环境 → 直启 Electron。
 #
 # 首次启动的判断依据不是「有没有装过」这种模糊状态，而是**三个运行时是否都可用**：
-#   Electron ≥ 33、Node ≥ 22.15、任意可用的 dsh
+#   Electron ≥ 33、Node ≥ 24.23、任意可用的 dsh
 # 三者齐备就直接启动（零下载、零检测开销）；缺任何一项就进入自举流程。
 # 这样「重装壳」「换机器」「手动删了 runtime」都能被正确识别，不需要额外的标记文件。
 set -uo pipefail
@@ -41,7 +41,7 @@ info() { printf '  · %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # 依赖的最低版本，与 tools/bootstrap.sh 保持一致
-NODE_MIN_MAJOR=22; NODE_MIN_MINOR=15
+NODE_MIN_MAJOR=24; NODE_MIN_MINOR=23
 ELECTRON_MIN_MAJOR=33
 # 本壳按这一版 Electron 验证过（与 tools/bootstrap.sh 的 ELECTRON_WANT 一致）。
 # MIN_MAJOR 是对外承诺的「能跑的最低版本」，两者不是一回事：只有 MIN_MAJOR
@@ -146,6 +146,16 @@ is_desktop_shell_shim() {
   size="$(wc -c <"$f" 2>/dev/null || echo 0)"
   [ "${size:-0}" -lt 4096 ] || return 1
   grep -q 'electron' "$f" 2>/dev/null
+}
+
+# 包内自带内核的判据：路径落在本壳目录的 resources/kernel 之下。
+# 这种路径属于「包的一部分」，随升级/卸载而变，不能回填进用户配置，
+# 也不该被当成用户自己装的 systemDsh。
+is_bundled_kernel() {
+  case "${1:-}" in
+    "$SHELL_DIR"/resources/kernel/*) return 0 ;;
+  esac
+  return 1
 }
 
 # ── PATH 兜底：GUI 会话会漏掉 node 的 bin 目录 ──────────────────────────
@@ -306,6 +316,15 @@ detect() {
       done
     fi
   fi
+
+  # 最后兜底：包内自带内核（offline deb 的 resources/kernel）。
+  # 排在所有系统/全局 dsh 之后：机器上已有能跑的 dsh 就优先用它（用户可控、
+  # 与系统更新同步）；只有哪都找不到 dsh 时，才落到 deb 自带的那一份 ——
+  # 这正是无网机器的常态。
+  if [ -z "$SYSTEM_DSH" ]; then
+    local kb="$SHELL_DIR/resources/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    [ -f "$kb" ] && SYSTEM_DSH="$kb"
+  fi
 }
 
 # 版本是否满足要求；不满足则清空对应变量
@@ -347,6 +366,8 @@ missing_list() {
 detect
 verify
 MISSING="$(missing_list)"
+KERNEL_KIND="系统 dsh"
+is_bundled_kernel "$SYSTEM_DSH" && KERNEL_KIND="包内自带内核"
 
 # ── 首启进度可见化 ───────────────────────────────────────────────────────
 # 缺运行时且当前不在终端里（双击启动器启动，Terminal=false 无输出）时，
@@ -428,12 +449,14 @@ if [ "$ELECTRON_OUTDATED" = "1" ] && [ -x "$BOOTSTRAP" ]; then
   say "  （进度：$RUNTIME_DIR/electron-upgrade.log；升级后下次启动生效）"
 fi
 
-# ── 推荐插件：检查 + 可见补齐 ────────────────────────────────────────────
+# ── 可选插件：检查 + 可见补齐 ────────────────────────────────────────────
+# 本仓默认清单为空（纯官方内核），这两步在空清单下是零开销 no-op：check 直接
+# 返回、不拉 pnpm；只有部署方在 install-plugins.sh 里填了包名时才会真的干活。
 # 运行时就绪时上面的自举块不会执行（bootstrap 一见「全部就绪」就提前返回），
-# 插件也就没人装——升级用户的常态。这里补上这段：启动前检查推荐插件，缺则
+# 插件也就没人装——升级用户的常态。这里补上这段：启动前检查清单，缺则
 # 在**可见的终端窗口**里补齐（沿用上面「借终端重跑自己」的同一套机制与
 # DSH_BOOTSTRAP_IN_TTY 防死循环标记），让下载过程与报错都看得见。
-# 快路径：同一壳版本下已确认齐备过 → 跳过查询，避免每次启动都拉一次 pnpm。
+# 快路径：同一壳版本下已确认齐备过 → 跳过查询。
 PLUGINS_SH="$SHELL_DIR/tools/install-plugins.sh"
 # 把本脚本刚探测到的内核路径显式交给插件脚本，让它以这里为准。
 # 它自己的 `command -v dsh` 会命中桌面壳 shim（~/.local/bin/dsh 排在 PATH
@@ -476,18 +499,22 @@ ELECTRON_CFG="$(config_value electron || true)"
 DSH_CFG="$(config_value systemDsh || true)"
 NODE_CFG="$(config_value nodeBinDir || true)"
 NEW_NODE_DIR="$(dirname "$NODE_BIN")"
+# 包内自带内核对用户配置是只读的：它随包升级/卸载，不该被持久化成
+# launcher.systemDsh（否则卸包后配置里留一条死路径，下次排查先被它误导）。
+DSH_WRITE="$SYSTEM_DSH"
+is_bundled_kernel "$SYSTEM_DSH" && DSH_WRITE="$DSH_CFG"
 
-if [ "$ELECTRON" != "$ELECTRON_CFG" ] || [ "$SYSTEM_DSH" != "$DSH_CFG" ] || [ "$NEW_NODE_DIR" != "$NODE_CFG" ]; then
+if [ "$ELECTRON" != "$ELECTRON_CFG" ] || [ "$DSH_WRITE" != "$DSH_CFG" ] || [ "$NEW_NODE_DIR" != "$NODE_CFG" ]; then
   say ""
   say "回填 config.json（检测到的路径与配置不一致）："
   [ "$ELECTRON" != "$ELECTRON_CFG" ]   && info "launcher.electron  : $ELECTRON_CFG  →  $ELECTRON"
   [ "$NEW_NODE_DIR" != "$NODE_CFG" ]  && info "launcher.nodeBinDir: $NODE_CFG  →  $NEW_NODE_DIR"
-  [ "$SYSTEM_DSH" != "$DSH_CFG" ]     && info "launcher.systemDsh : $DSH_CFG  →  $SYSTEM_DSH"
+  [ "$DSH_WRITE" != "$DSH_CFG" ]     && info "launcher.systemDsh : $DSH_CFG  →  $DSH_WRITE"
 
   cp -n "$USER_CONFIG" "$USER_CONFIG.bak-first-run" 2>/dev/null || true
   set_user_kv electron "$ELECTRON"
   set_user_kv nodeBinDir "$NEW_NODE_DIR"
-  set_user_kv systemDsh "$SYSTEM_DSH"
+  set_user_kv systemDsh "$DSH_WRITE"
   ok "已写回用户配置（备份：$USER_CONFIG.bak-first-run）"
 fi
 
@@ -538,7 +565,7 @@ esac
 export DSH_HOME
 
 say ""
-say "▶ 启动 DSH 社区壳（系统内核模式）"
+say "▶ 启动 DSH 社区壳（内核：$KERNEL_KIND）"
 say "  shell    : $SHELL_DIR"
 say "  electron : $ELECTRON"
 say "  node     : $NODE_BIN"

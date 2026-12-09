@@ -42,11 +42,16 @@ ELECTRON_MIRRORS=(
 )
 NPM_REGISTRY="https://registry.npmmirror.com"
 
-# 版本要求：内核用到 zlib.createZstdDecompress，Node 22.15 起才有；
+# 版本要求：内核 0.2.3 的 engines 是 `^24.22.3 || >=26.13.1`；这里取
+# >=24.23 作为 24 系列内的安全下限（24.22.0~24.22.2 不满足内核）。
+# 离线包内嵌的 NODE_WANT 必须满足同一个几何约束。
 # Electron 下限是本壳开发验证过的版本，更高版本同样接受。
-NODE_WANT="v24.19.0"
-NODE_MIN_MAJOR=22
-NODE_MIN_MINOR=15
+# 版本要求：内核 0.2.3 的 engines 是 `^24.22.3 || >=26.13.1`；这里取
+# >=24.23 作为 24 系列内的安全下限（24.22.0~24.22.2 不满足内核）。
+# 离线包内嵌的 NODE_WANT 必须满足同一个几何约束。
+NODE_WANT="v24.23.0"
+NODE_MIN_MAJOR=24
+NODE_MIN_MINOR=23
 # ELECTRON_WANT 是「本壳默认要装的那一版」；ELECTRON_MIN_MAJOR 是「能跑的最低
 # 主版本」（对外承诺：装 33 也能跑，别把用户挡在门外）。两者不是一回事：
 #   - 低于 MIN_MAJOR → 不可用，必须换；
@@ -373,6 +378,14 @@ detect() {
       [ -f "$candidate" ] && { DSH_BIN="$candidate"; break; }
     done
   fi
+
+  # 包内自带内核（offline deb 的 resources/kernel）：所有系统/全局 dsh 都没有
+  # 时的兜底。有了它，离线机器首启不必 npm install，check 也直接报「已就绪」。
+  # 与 start-shell.sh 的 detect() 必须保持同一口径（tools/check-runtime-paths.sh 有断言）。
+  if [ -z "$DSH_BIN" ]; then
+    local bundled_kernel="$SHELL_DIR/resources/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    [ -f "$bundled_kernel" ] && DSH_BIN="$bundled_kernel"
+  fi
 }
 
 report() {
@@ -441,8 +454,11 @@ install_node() {
   say "国内镜像优先"
   # offline deb 内嵌了压缩包：直接解包，零网络
   if try_offline_unpack node "$NODE_WANT" "node-${NODE_WANT}-linux-$(arch_label).tar.gz"; then
-    NODE_BIN="$(locate "$RUNTIME_DIR"/node-${NODE_WANT}-linux-*/bin/node || true)"
-    [ -n "$NODE_BIN" ] && return 0
+    # 解包后的路径是确定的，别再走 locate：locate 的签名是
+    # (配置值, 命令名, 候选...)，单参数调用在 set -u 下因 $2 未绑定而失败，
+    # 结果空串 → 回退到联网下载。离线机器上那就是「解包成功却仍报下载失败」。
+    NODE_BIN="$RUNTIME_DIR/node-${NODE_WANT}-linux-$(arch_label)/bin/node"
+    [ -x "$NODE_BIN" ] && return 0
   fi
   mkdir -p "$RUNTIME_DIR"
   local arch file url dest mirror
@@ -491,8 +507,9 @@ install_electron() {
   say "国内镜像优先，约 180MB，请耐心等待"
   # offline deb 内嵌了压缩包：直接解包，零网络
   if try_offline_unpack electron "$ELECTRON_WANT" "electron-${ELECTRON_WANT}-linux-$(arch_label).zip"; then
-    ELECTRON_BIN="$(locate "$RUNTIME_DIR"/electron-${ELECTRON_WANT}/electron || true)"
-    [ -n "$ELECTRON_BIN" ] && return 0
+    # 同上：解包目标目录由 ELECTRON_WANT 唯一决定，不用 locate 猜。
+    ELECTRON_BIN="$RUNTIME_DIR/electron-${ELECTRON_WANT}/electron"
+    [ -x "$ELECTRON_BIN" ] && return 0
   fi
   mkdir -p "$RUNTIME_DIR"
   local arch file url dest mirror
@@ -565,7 +582,7 @@ install_dsh() {
   [ -n "$NODE_BIN" ] || { bad "需要先有 Node"; return 1; }
   use_node_bin_on_path
 
-  local node_dir npm_bin log rc
+  local node_dir npm_bin log rc spec pin_file pin
   node_dir="$(dirname "$NODE_BIN")"
   npm_bin="$node_dir/npm"
   if [ ! -x "$npm_bin" ]; then
@@ -598,7 +615,18 @@ install_dsh() {
   fi
   info "日志：$log"
 
-  "$npm_bin" install --global --registry "$NPM_REGISTRY" @deepseek-ai/dsh@latest >>"$log" 2>&1
+  # 按构建时写入的锁版本安装，而不是 @latest：本仓的内核版本由
+  # upstream.lock.json 唯一决定，在线/离线两条安装路径必须是同一颗内核。
+  # 没有 pin 文件（从源码直接跑）时才退回 @latest。
+  spec="@deepseek-ai/dsh@latest"
+  pin_file="$SHELL_DIR/tools/kernel-pin.txt"
+  if [ -f "$pin_file" ]; then
+    pin="$(head -1 "$pin_file" | tr -d '[:space:]')"
+    [ -n "$pin" ] && spec="@deepseek-ai/dsh@$pin"
+  fi
+  info "内核：$spec"
+
+  "$npm_bin" install --global --registry "$NPM_REGISTRY" "$spec" >>"$log" 2>&1
   rc=$?
   if [ "$rc" -eq 0 ]; then
     ok "dsh 已通过 npm 安装（日志：$log）"
@@ -627,6 +655,16 @@ install_dsh() {
 # 全局 /opt/.../config.json 保持只读（root 才写得动、且多用户会互相覆盖），
 # 所以自举检测到的路径写进每个用户自己的 ~/.config/dsh-desktop/config.json。
 # 改动前备份；用 sed 做定点替换，保留文件里的注释字段。
+# ── 包内自带内核的判据 ────────────────────────────────────────────────
+# 与 start-shell.sh 的同名函数保持同一口径：落在本壳目录 resources/kernel
+# 之下、随包升级/卸载而变的路径，不该被当成用户自己装的 systemDsh。
+is_bundled_kernel() {
+  case "${1:-}" in
+    "$SHELL_DIR"/resources/kernel/*) return 0 ;;
+  esac
+  return 1
+}
+
 writeback() {
   mkdir -p "$USER_CONFIG_DIR"
   # 临时文件统一在此声明，if/else 两个分支都必须赋值，否则 set -u 下
@@ -653,7 +691,12 @@ writeback() {
       */bin.js) : ;;  # 已经是脚本路径，直接用
       *) DSH_BIN="$(command -v "$DSH_BIN" 2>/dev/null || echo "$DSH_BIN")" ;;
     esac
-    set_kv systemDsh "$DSH_BIN"
+    # 包内自带内核不写进用户配置：它随包升级/卸载，写进去就成死路径。
+    if is_bundled_kernel "$DSH_BIN"; then
+      : # 不写；DSH_BIN 保留着给下面的插件补装用
+    else
+      set_kv systemDsh "$DSH_BIN"
+    fi
   fi
 
   mv "$tmp" "$USER_CONFIG"
@@ -715,7 +758,9 @@ case "$cmd" in
       say "完成。重新运行 start-shell.sh 即可启动。"
       # 运行时就绪后顺手装默认插件（dsh 已可用）；失败只告警不阻塞。
       # 用 || true 兜底：脚本 set -u 下任何异常都不能影响「安装成功」的结论。
-      bash "$SHELL_DIR/tools/install-plugins.sh" || true
+      # 显式把刚解析出的内核交给插件脚本：否则它只能自己 `command -v dsh`，
+      # 在只有包内自带内核的离线包上会误报「未找到 dsh」。
+      DSH_KERNEL_BIN="${DSH_BIN:-}" bash "$SHELL_DIR/tools/install-plugins.sh" || true
     else
       bad "有项目未能安装，请检查网络后重试"
       exit 1

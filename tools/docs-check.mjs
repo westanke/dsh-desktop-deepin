@@ -26,7 +26,7 @@ import { join } from 'node:path'
  *
  * 刻意不用 `process.cwd()`：那样从子目录里 `node tools/docs-check.mjs` 会读到
  * 别的 package.json。`import.meta.dirname` 自 Node 20.11 起可用，而 package.json
- * 的 `engines` 已要求 `node >= 22.15.0`；留一个 cwd 兜底只为防御性。
+ * 的 `engines` 已要求 `node >= 24.23.0`；留一个 cwd 兜底只为防御性。
  */
 const here = import.meta.dirname ?? process.cwd()
 const repoRoot = import.meta.dirname ? join(here, '..') : process.cwd()
