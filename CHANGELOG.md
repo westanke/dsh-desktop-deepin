@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.26] — 2026-12-14
 
 ### 变更
 
@@ -28,7 +28,35 @@ All notable changes to this project are documented here. The format follows
   `dshmarket` 由此从 1.20.0 一路跟到 1.88.2，`SHIPPED_PLUGIN_PATCHES` 的补丁基线
   在 1.88.2 上仍逐字匹配。
 
+- **平台身份上报真平台**（对照官方 `0.3.0-rc.1` 时发现的缺陷）。本壳用 `--profile web`
+  起内核，而内核只在 `profileContext.name === 'desktop'` 时才给账号插件
+  `desktopPlatform`，于是无论跑在哪个系统上都上报 `x-client-platform: web`。
+  现在在补丁覆盖层显式写入带 `config.desktopPlatform` 的 `deepseek-account` 行，
+  `desktopPlatformFor()` 把 `process.platform` 收窄成 `darwin` / `win32` / `linux`
+  三值，不支持的平台返回 `undefined` 让该行保持原样。已用真实内核验证：
+  不加补丁时该行求值为 `null`，加补丁后 `--dump-config` 得到字面量 `linux`。
+
+- **README 定位改为「适配当前系统的 UOS 与 GLIBC 基线」**。官方 `0.3.0-rc.1` 首度
+  发布 Linux 打包流水线，原先「同类壳里只有这一家出 Linux ARM64 包」的说法不再
+  成立。新表述讲的是国产整机上实际部署的 UOS 20 / Deepin 20 库基线：glibc 停在
+  2.28，比同类壳假设的基线低两代以上。ARM64 双包的事实保留，不再作对比卖点。
+
 ### 修复
+
+- **登录 shell 超时语义与官方不一致**
+  原实现把 `timeout` 和 `abort` 一起当成「整体放弃」：第一个候选超时就退回继承
+  环境。官方的语义是只有 `aborted` 才整体放弃，超时只是结束该候选、继续试下一个。
+  现已对齐；非法超时值回落 `10000ms` 并打一条可见 warn。
+
+- **设置文件读取把各类错误压成同一个空对象**
+  原先文件缺失、读取失败、JSON 损坏全部返回 `{}`。现在分 `read` / `json` /
+  `structure` / `version` / `field` 五类，单字段无效只丢该字段，读取不创建文件。
+
+- **README 验证环境的 glibc 数字与实测不符**
+  原写 `glibc 2.31` / GLIBC 符号上限 `2.30`。在 UOS Desktop 20 Professional
+  （`Y2020E0001`，内核 `4.19.0-amd64-desktop`，海光 C86-3G，x86_64）实测
+  `getconf GNU_LIBC_VERSION` 为 **2.28**，`libc.so.6` 符号上限 2.28，
+  `libstdc++.so.6` 的 GLIBCXX 上限 3.4.25，三处表述均按实测值改正。
 
 - **`npm run kernel:install` 被用户自己的 `allow-scripts` 配置打断**
   `npm run` 会把 shell 里的 `npm_config_allow_scripts` 注入子进程，子 npm 视其为
