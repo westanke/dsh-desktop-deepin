@@ -39,16 +39,16 @@ describe('nodeBinaryName', () => {
 
 describe('nodeArchiveBinaryPath', () => {
   it('reads the official archive layouts, not a single guessed filename', () => {
-    assert.equal(nodeArchiveBinaryPath('node-v22.22.0-win-x64.zip'), 'node.exe')
-    assert.equal(nodeArchiveBinaryPath('node-v22.22.0-darwin-arm64.tar.gz'), 'bin/node')
-    assert.equal(nodeArchiveBinaryPath('node-v22.22.0-darwin-x64.tar.gz'), 'bin/node')
+    assert.equal(nodeArchiveBinaryPath('node-v24.24.0-win-x64.zip'), 'node.exe')
+    assert.equal(nodeArchiveBinaryPath('node-v24.24.0-darwin-arm64.tar.gz'), 'bin/node')
+    assert.equal(nodeArchiveBinaryPath('node-v24.24.0-darwin-x64.tar.gz'), 'bin/node')
   })
 })
 
 describe('nodeArchiveFolder', () => {
   it('strips the compression suffix the official builds actually use', () => {
-    assert.equal(nodeArchiveFolder('node-v22.22.0-win-x64.zip'), 'node-v22.22.0-win-x64')
-    assert.equal(nodeArchiveFolder('node-v22.22.0-darwin-arm64.tar.gz'), 'node-v22.22.0-darwin-arm64')
+    assert.equal(nodeArchiveFolder('node-v24.24.0-win-x64.zip'), 'node-v24.24.0-win-x64')
+    assert.equal(nodeArchiveFolder('node-v24.24.0-darwin-arm64.tar.gz'), 'node-v24.24.0-darwin-arm64')
   })
 })
 

@@ -25,7 +25,28 @@ import { fileURLToPath } from 'node:url'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const kernelDir = join(repoRoot, 'resources', 'kernel')
 
-/** @typedef {{kernel: {name: string, version: string, integrity: string, bin: string}, shippedPlugins?: Record<string, {version: string, integrity: string}>}} UpstreamLock */
+/**
+ * Environment for the `npm` child processes spawned here.
+ *
+ * `npm run kernel:install` injects the user's own `allow-scripts` list into the
+ * child environment as `npm_config_allow_scripts`. npm treats that inherited
+ * variable as an explicit `--allow-scripts`, and an explicit one is rejected
+ * outright in project-scoped installs with `EALLOWSCRIPTS` — so the very allow-list
+ * a developer configured for their shell would abort this build. The policy here is
+ * encoded in the payload manifest's `allowScripts` (see `main`), not in the
+ * environment, so the inherited variable has to go.
+ *
+ * @returns {NodeJS.ProcessEnv}
+ */
+function npmSpawnEnv() {
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'npm_config_allow_scripts') delete env[key]
+  }
+  return env
+}
+
+/** @typedef {{kernel: {name: string, version: string, integrity: string, bin: string}, shippedPlugins?: Record<string, {version?: string, integrity?: string, description?: string}>}} UpstreamLock */
 
 /** @returns {UpstreamLock} */
 function readLock() {
@@ -42,9 +63,31 @@ function main() {
   // and `prepack:app` re-runs this script on every `dist:*` invocation. Verifying
   // the installed manifest is cheaper than reinstalling, and is the same check the
   // full path runs at the end.
-  if (isAlreadyInstalled(kernel) && areShippedPluginsInstalled(shippedPlugins ?? {})) {
-    console.log(`kernel ${kernel.version} already installed; skipping npm install`)
+  if (isAlreadyInstalled(kernel)) {
+    // Unpinned shipped plugins follow the registry's latest, so "already
+    // installed" is not enough: the installed copy may be behind. Comparing
+    // against the registry costs one metadata request per plugin and only runs
+    // when the kernel itself is already in place (the common rebuild path).
+    const behind = shippedPluginsBehindLatest(shippedPlugins ?? {})
+    if (behind.length === 0 && areShippedPluginsInstalled(shippedPlugins ?? {})) {
+      console.log(`kernel ${kernel.version} already installed; skipping npm install`)
+      installMissingPeers(kernelDir)
+      patchShippedPlugins()
+      verify(kernel)
+      verifyShippedPlugins(shippedPlugins ?? {})
+      console.log(`kernel ${kernel.version} installed and verified`)
+      return
+    }
+    console.log(
+      behind.length === 0
+        ? `kernel ${kernel.version} already installed; skipping npm install`
+        : `kernel ${kernel.version} already installed, but shipped plugins are behind latest: ${behind.join(', ')}`,
+    )
+    // Only the shipped plugins move; reinstalling the kernel would throw away a
+    // tree that already matches the lock.
+    installShippedPlugins(shippedPlugins ?? {})
     installMissingPeers(kernelDir)
+    patchShippedPlugins()
     verify(kernel)
     verifyShippedPlugins(shippedPlugins ?? {})
     console.log(`kernel ${kernel.version} installed and verified`)
@@ -58,9 +101,15 @@ function main() {
 
   // A private, versionless manifest: this directory is a payload, not a package, and
   // npm should never treat it as publishable or try to resolve a name for it.
+  //
+  // `allowScripts: {}` pins an empty allow-list so that no package's install script can
+  // run. npm 11 replaced `--ignore-scripts` for project-scoped installs with this
+  // manifest field: passing `--ignore-scripts` alone aborts with `EALLOWSCRIPTS`
+  // ("--allow-scripts is not allowed in project-scoped installs"). The empty list is the
+  // same policy the flag was enforcing, stated where npm now reads it.
   writeFileSync(
     join(kernelDir, 'package.json'),
-    `${JSON.stringify({ name: 'dsh-kernel-payload', private: true, version: '0.0.0' }, null, 2)}\n`,
+    `${JSON.stringify({ name: 'dsh-kernel-payload', private: true, version: '0.0.0', allowScripts: {} }, null, 2)}\n`,
     'utf8',
   )
 
@@ -75,7 +124,7 @@ function main() {
       '--omit=dev',
       '--install-strategy=hoisted',
     ],
-    { cwd: kernelDir, stdio: 'inherit', shell: process.platform === 'win32' },
+    { cwd: kernelDir, stdio: 'inherit', shell: process.platform === 'win32', env: npmSpawnEnv() },
   )
 
   // Shipped plugins are installed alongside the kernel, under the same `node_modules/`
@@ -163,6 +212,7 @@ function rebuildNativeModules() {
           cwd: kernelDir,
           stdio: 'inherit',
           shell: process.platform === 'win32',
+          env: npmSpawnEnv(),
         },
       )
     } catch (error) {
@@ -194,7 +244,7 @@ function installLinuxPty() {
   execFileSync(
     'npm',
     ['install', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', 'node-pty@1.1.0-beta7'],
-    { cwd: kernelDir, stdio: 'inherit' },
+    { cwd: kernelDir, stdio: 'inherit', env: npmSpawnEnv() },
   )
 }
 
@@ -256,6 +306,52 @@ function isCommentKey(key) {
 }
 
 /**
+ * Names of unpinned shipped plugins whose installed copy is older than the
+ * registry's latest release.
+ *
+ * Asked only on the fast path (kernel already on disk), because answering it is
+ * a network request per plugin. Pinned plugins are never "behind": the pin says
+ * what to install and {@link areShippedPluginsInstalled} already checks it.
+ *
+ * A failed lookup is reported and treated as "not behind" rather than failing
+ * the build — an offline rebuild of an already-correct tree should still work,
+ * and the install step below would fail loudly anyway if it had to fetch.
+ *
+ * @param {NonNullable<UpstreamLock['shippedPlugins']>} plugins
+ * @returns {string[]}
+ */
+function shippedPluginsBehindLatest(plugins) {
+  let installed
+  try {
+    installed = JSON.parse(readFileSync(join(kernelDir, 'package-lock.json'), 'utf8'))
+  } catch {
+    return []
+  }
+
+  const behind = []
+  for (const [name, pin] of Object.entries(plugins)) {
+    if (isCommentKey(name) || pin.version !== undefined) continue
+    const current = installed.packages?.[`node_modules/${name}`]?.version
+    if (typeof current !== 'string') continue
+    let latest
+    try {
+      latest = execFileSync(
+        process.platform === 'win32' ? 'npm.cmd' : 'npm',
+        ['view', `${name}@latest`, 'version'],
+        { encoding: 'utf8', shell: process.platform === 'win32', env: npmSpawnEnv() },
+      ).trim()
+    } catch (error) {
+      console.error(
+        `could not resolve the latest ${name} (assuming installed is current): ${error instanceof Error ? error.message : String(error)}`,
+      )
+      continue
+    }
+    if (latest !== '' && latest !== current) behind.push(`${name} ${current} -> ${latest}`)
+  }
+  return behind
+}
+
+/**
  * Reads every installed package's `peerDependencies` and explicitly installs
  * any peer missing from `node_modules`. Uses `--legacy-peer-deps` so a
  * peer's own rc-range peers cannot re-trigger ERESOLVE.
@@ -304,29 +400,38 @@ function installMissingPeers(kernelDir) {
       '--legacy-peer-deps',
       ...missing,
     ],
-    { cwd: kernelDir, stdio: 'inherit', shell: process.platform === 'win32' },
+    { cwd: kernelDir, stdio: 'inherit', shell: process.platform === 'win32', env: npmSpawnEnv() },
   )
 }
 
 /**
- * Installs the shipped plugins (pinned in `upstream.lock.json#shippedPlugins`) into
- * the kernel tree, where the bundle resolver can find them via the install anchor.
+ * Installs the shipped plugins into the kernel tree, where the bundle resolver
+ * can find them via the install anchor.
  *
  * Each plugin is fetched and laid down in its own `npm install --save`. Saving
  * (rather than `--no-save`) is required for the verification step to work:
  * `package-lock.json` has to record the shipped plugin's entry, otherwise
- * {@link verifyShippedPlugins} has nothing to compare against. The dependency
+ * {@link verifyShippedPlugins} has nothing to read. The dependency
  * also lands in the placeholder kernel manifest at `resources/kernel/package.json`,
  * which is fine — that file is `private: true` and never published, and a
  * declared dependency is exactly what `healProfilesModuleFallback` walks to
  * symlink into the user's profile node_modules.
+ *
+ * Plugins install at the registry's latest release by default: a lock entry
+ * carries only a description, so a rebuild follows the newest version rather
+ * than drifting behind a stale pin. A `version` (and, optionally, an
+ * `integrity`) on the entry is still honoured and is the only way to freeze a
+ * release — see {@link verifyShippedPlugins}.
  *
  * @param {NonNullable<UpstreamLock['shippedPlugins']>} plugins
  */
 function installShippedPlugins(plugins) {
   for (const [name, pin] of Object.entries(plugins)) {
     if (isCommentKey(name)) continue
-    console.log(`installing shipped plugin ${name}@${pin.version}`)
+    // No pin in the lock means the registry's latest release. The pinned form is
+    // kept so an entry can opt back into a frozen version when one is needed.
+    const spec = pin.version === undefined ? `${name}@latest` : `${name}@${pin.version}`
+    console.log(`installing shipped plugin ${spec}`)
     execFileSync(
       process.platform === 'win32' ? 'npm.cmd' : 'npm',
       [
@@ -336,17 +441,21 @@ function installShippedPlugins(plugins) {
         '--no-audit',
         '--no-fund',
         '--legacy-peer-deps',
-        `${name}@${pin.version}`,
+        spec,
       ],
-      { cwd: kernelDir, stdio: 'inherit', shell: process.platform === 'win32' },
+      { cwd: kernelDir, stdio: 'inherit', shell: process.platform === 'win32', env: npmSpawnEnv() },
     )
   }
 }
 
 /**
- * Whether every shipped plugin is already installed at its pinned version. Used
+ * Whether every shipped plugin is already installed. Used
  * together with {@link isAlreadyInstalled} for the kernel entry to decide whether
  * the network round-trip can be skipped entirely.
+ *
+ * A plugin without a pinned version is present at whatever the registry's
+ * latest is, so presence is the whole of the check; a pinned plugin must also
+ * match, otherwise a rebuild reinstalls every time.
  *
  * @param {NonNullable<UpstreamLock['shippedPlugins']>} plugins
  * @returns {boolean}
@@ -365,14 +474,17 @@ function areShippedPluginsInstalled(plugins) {
   return names.every((name) => {
     const entry = installed.packages?.[`node_modules/${name}`]
     const plugin = plugins[name]
-    return entry !== undefined && plugin !== undefined && entry.version === plugin.version
+    if (entry === undefined || plugin === undefined) return false
+    return plugin.version === undefined || entry.version === plugin.version
   })
 }
 
 /**
- * Verifies every shipped plugin against its lock entry. Mirrors {@link verify} for
- * the kernel entry itself: a build that ships the wrong plugin is as wrong as a
- * build that ships the wrong kernel.
+ * Verifies every shipped plugin. Mirrors {@link verify} for the kernel entry
+ * itself: a build that ships the wrong plugin is as wrong as a build that ships
+ * the wrong kernel. A `version`/`integrity` pin is checked when the entry has
+ * one; an entry without a pin is only checked for presence, because there is
+ * nothing fixed to compare it against.
  *
  * @param {NonNullable<UpstreamLock['shippedPlugins']>} plugins
  */
@@ -389,15 +501,20 @@ function verifyShippedPlugins(plugins) {
     if (entry === undefined) {
       throw new Error(`shipped plugin ${name} is absent from the installed tree`)
     }
-    if (entry.version !== pin.version) {
+    if (entry.version === undefined) {
+      throw new Error(`shipped plugin ${name} has no version recorded in package-lock.json`)
+    }
+    // Pins are optional: an entry without one is installed at the registry's
+    // latest, and there is no fixed version or integrity to compare against.
+    if (pin.version !== undefined && entry.version !== pin.version) {
       throw new Error(
         `installed ${name}@${entry.version}, but upstream.lock.json pins ${pin.version}`,
       )
     }
-    if (entry.integrity !== pin.integrity) {
+    if (pin.integrity !== undefined && entry.integrity !== pin.integrity) {
       throw new Error(
         [
-          `integrity mismatch for ${name}@${pin.version}`,
+          `integrity mismatch for ${name}@${entry.version}`,
           `  expected: ${pin.integrity}`,
           `  actual:   ${String(entry.integrity)}`,
           'The registry served a different shipped-plugin artefact than the one this repository pinned.',
@@ -430,48 +547,49 @@ const SHIPPED_PLUGIN_PATCHES = /** @type {const} */ ([
     file: 'lib/dsh-cli.js',
     // Why this is patched:
     //
-    // dsh-market's PATH probe hard-codes a small list of bin directories
-    // (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, the Node install
-    // dir). It misses the Node-version-manager installs that are by far the
-    // most common way a developer actually has npm/corepack/pnpm on disk —
-    // `~/.nvm/versions/node/<v>/bin` for nvm, `~/.fnm/node-versions/<v>/.../bin`
-    // for fnm. When dsh is launched from a GUI (Electron .desktop file, a
-    // packaged app), the shell function that adds those directories to PATH
-    // never runs, so every child the market spawns fails with ENOENT and the
-    // user gets a "install pnpm" hint for a problem the fix is on their disk.
+    // dsh-market's PATH probe is built in `toolSearchDirs`, which enumerates a
+    // small static list of bin directories (`/opt/homebrew/bin`,
+    // `/usr/local/bin`, `~/.local/bin`, the Node install dir) and never sees the
+    // Node-version-manager installs that are by far the most common way a
+    // developer actually has npm/corepack/pnpm on disk — `~/.nvm/versions/node/<v>/bin`
+    // for nvm, `~/.fnm/node-versions/<v>/.../bin` for fnm. When dsh is launched
+    // from a GUI (Electron .desktop file, a packaged app), the shell function
+    // that adds those directories to PATH never runs, so every child the market
+    // spawns fails with ENOENT and the user gets a "install pnpm" hint for a
+    // problem the fix is already on their disk.
     //
-    // The patch enumerates those version-manager bin directories and adds
-    // them to the candidate list, so a probe for `npm` finds the one sitting
-    // in the user's nvm tree.
-    find: `function spawnEnv() {
-    // pnpm v10+ blocks forever on a silent interactive prompt without a TTY;
-    // CI mode forces it to act or fail instead of asking.
-    const separator = process.platform === 'win32' ? ';' : ':';
-    const parts = (process.env.PATH ?? '').split(separator).filter(part => part !== '');
-    const candidates = process.platform === 'win32'
-        ? [nodeBinDir, ...extraPathDirs]
-        : ['/opt/homebrew/bin', '/usr/local/bin', join(homedir(), '.local', 'bin'), nodeBinDir, ...extraPathDirs];`,
-    replace: `function spawnEnv() {
-    // pnpm v10+ blocks forever on a silent interactive prompt without a TTY;
-    // CI mode forces it to act or fail instead of asking.
-    const separator = process.platform === 'win32' ? ';' : ':';
-    const parts = (process.env.PATH ?? '').split(separator).filter(part => part !== '');
-    const candidates = process.platform === 'win32'
-        ? [nodeBinDir, ...extraPathDirs]
-        : [
-            '/opt/homebrew/bin',
-            '/usr/local/bin',
-            join(homedir(), '.local', 'bin'),
-            ...nodeVersionManagerBins(),
-            nodeBinDir,
-            ...extraPathDirs,
-        ];
-    for (const bin of candidates) {
-        if (!parts.includes(bin))
-            parts.push(bin);
-    }
-    return { ...process.env, ...proxyEnvForPnpm(process.env, activeRegion()), CI: 'true', PATH: parts.join(separator) };
+    // The patch is three coordinated edits to the same file:
+    //   1. `readdirSync` is imported (the helper below reads the version-manager
+    //      roots; the upstream import list does not have it).
+    //   2. `toolSearchDirs` appends the version-manager bin directories to its
+    //      candidate list, alongside the static defaults.
+    //   3. The helper itself is appended after `toolSearchDirs`.
+    // A single literal find/replace cannot span all three, so the entries are
+    // ordered and each targets a distinct anchor. They are idempotent: once the
+    // helper is in place, its `find` does not match again.
+    find: `import { existsSync, readFileSync, rmSync } from 'node:fs';`,
+    replace: `import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';`,
+  },
+  {
+    plugin: 'dshmarket',
+    file: 'lib/dsh-cli.js',
+    find: `    dirs.push(nodeBinDir, ...extraPathDirs);`,
+    replace: `    dirs.push(...nodeVersionManagerBins(), nodeBinDir, ...extraPathDirs);`,
+  },
+  {
+    plugin: 'dshmarket',
+    file: 'lib/dsh-cli.js',
+    find: `    // Deduped: PNPM_HOME usually names one of the defaults below it, and a
+    // list that says the same directory twice reads as carelessness in the
+    // one place a user goes looking for an answer.
+    return [...new Set(dirs.filter(dir => dir.trim() !== ''))];
+}`,
+    replace: `    // Deduped: PNPM_HOME usually names one of the defaults below it, and a
+    // list that says the same directory twice reads as carelessness in the
+    // one place a user goes looking for an answer.
+    return [...new Set(dirs.filter(dir => dir.trim() !== ''))];
 }
+
 /**
  * \`bin\` directories the Node version managers (nvm, fnm) install their shims
  * under. A desktop launch never inherits the shell function that adds them to
