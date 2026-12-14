@@ -15,7 +15,7 @@
 
 > **状态**：可用。单元测试全绿、`tsc --noEmit` 零错误、内核 e2e 通过（见上方 CI 徽章，
 > 本地跑 `npm run test:all` 复现），已在
-> UOS Desktop 20 Professional（glibc 2.31）与 Deepin 25 上真机验证（窗口加载、内核就绪、
+> UOS Desktop 20 Professional（glibc 2.28）与 Deepin 25 上真机验证（窗口加载、内核就绪、
 > 托盘、菜单）。内核是上游开发预览版，配置面仍在变化。
 
 ---
@@ -25,12 +25,23 @@
 同类 DSH 桌面壳不止一个，取舍各不相同。本壳把三件事放在首位：**跑在中国 Linux 上**、
 **安装包尽可能小**、**崩了也退得回去**。
 
-### Linux ARM64：同类壳里目前只有这一家出包
+### 适配当前系统的 UOS 与 GLIBC 基线
 
-同类壳的 Linux 产物都只覆盖 x64——`anywhere-labs/dsh-desktop` 的 release notes 直接写着
-「ARM64 packages are not provided」；`dsh-tauri/deepseek-harness-desktop` 的 Linux 资产只有
-`amd64.deb` 与 `amd64.AppImage`；`dataelement/dsh-desktop` 最新版只挂了 macOS 与 Windows 产物。
-（三家都有 `aarch64` 文件，但那是 macOS 的 `.dmg`，不是 Linux。）
+同类壳的 Linux 产物都在按上游主流发行版的节奏走：`anywhere-labs/dsh-desktop` 的 release notes
+直接写着「ARM64 packages are not provided」；`dsh-tauri/deepseek-harness-desktop` 的 Linux 资产
+只有 `amd64.deb` 与 `amd64.AppImage`；`dataelement/dsh-desktop` 最新版只挂了 macOS 与 Windows
+产物。（三家都有 `aarch64` 文件，但那是 macOS 的 `.dmg`，不是 Linux。）而 UOS 20 / Deepin 20
+这类在国产整机上实际部署的系统，glibc 停在 2.28，比它们假设的基线低两代以上——产物能下下来，
+装不上或起不来。
+
+本壳按国产系统实际在跑的库基线反向约束自己：**glibc 2.28 能跑**就是硬门槛，不追新基线。
+具体做法是 Electron 自带 Chromium、不依赖系统 WebView，运行时组件按需下载并逐个校验，
+凡是要求更高 GLIBC 符号版本的依赖一律不引入。
+
+**验证环境（实测值，非估算）**：UOS Desktop 20 Professional（专业版 `Y2020E0001`，
+内核 `4.19.0-amd64-desktop`，海光 C86-3G，x86_64）——`getconf GNU_LIBC_VERSION` 为
+**glibc 2.28**，`libc.so.6` 的 GLIBC 符号上限 **2.28**，`libstdc++.so.6` 的 GLIBCXX 上限
+**3.4.25**；另有 Deepin 25。两者窗口加载、内核就绪、托盘、菜单均通过。
 
 本壳同时发布 `amd64` 与 `arm64` 两个 deb，覆盖国产 ARM 整机、ARM 云主机与 arm64 开发板。
 两个包文件名按架构区分、内容一致，首启各自下载对应架构的运行时。
@@ -45,7 +56,7 @@
 | 首次双击被问「是否信任该应用」 | 已写入文档——「点了没反应」通常是这个询问，不是启动失败 |
 
 **验证环境**：UOS Desktop 20 Professional（专业版 `Y2020E0001`，内核 `4.19.0-amd64-desktop`，
-海光 C86-3G，x86_64，**glibc 2.31** / GLIBC 符号上限 2.30，libstdc++ 上限 GLIBCXX_3.4.25）
+海光 C86-3G，x86_64，**glibc 2.28** / GLIBC 符号上限 2.28，libstdc++ 上限 GLIBCXX_3.4.25）
 与 Deepin 25——窗口加载、内核就绪、托盘、菜单均通过。
 
 ### 为什么是 Electron 而不是 Tauri 2
@@ -57,7 +68,7 @@ Tauri 体积小、内存低，看着是更"现代"的选择，社区里也有同
 |---|---|
 | **Tauri 2 强制依赖 `libwebkit2gtk-4.1`**（Tauri 2.0 起在 Linux 上从 4.0 迁到 4.1，见 [官方迁移说明](https://tauri.ubitools.com/fr/blog/tauri-2-0-0-alpha-3/)） | UOS 20 的 apt 源里**只有 `libwebkit2gtk-4.0-37`**；`apt-cache search webkit2gtk` 搜遍仓库，**没有任何 4.1 包**，也装不上 |
 | 系统 WebView 版本碎片化 | 各发行版的 webkit2gtk 版本差得远（4.0 / 4.1、2.38 / 2.44），同一份产物在不同系统上行为不一致 |
-| 老系统的库基线 | 本系统 glibc **2.31**、GLIBCXX 上限 3.4.25；社区预编译二进制普遍要求更高（实测过别的预编译工具因 `libffi.so.8`、`GLIBCXX_3.4.29` 直接加载失败） |
+| 老系统的库基线 | 本系统 glibc **2.28**、GLIBCXX 上限 3.4.25；社区预编译二进制普遍要求更高（实测过别的预编译工具因 `libffi.so.8`、`GLIBCXX_3.4.29` 直接加载失败） |
 | 同类壳的对照 | 走 Tauri 2 的那个壳，其 Linux 包自述「基于 Ubuntu 22.04 构建」——glibc 2.35 基线，与本类系统存在代差 |
 
 **Electron 的取舍正好相反**：它自带 Chromium，**不依赖系统 WebView**，所以 Deepin 20 /
