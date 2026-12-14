@@ -97,15 +97,6 @@ export const FAILURE = Object.freeze({
 })
 
 /**
- * Failure reasons that must stop the whole read rather than move to the next
- * candidate: an abort is the caller's decision, and a timeout already burned
- * the budget this shell was given.
- *
- * @type {ReadonlySet<string>}
- */
-const ABORT_AND_TIMEOUT = new Set([FAILURE.aborted, FAILURE.timeout])
-
-/**
  * @typedef {object} LoginShellFailure
  * @property {string} shell - the candidate that was tried
  * @property {string} reason - `exit <code>`, a signal name, a spawn error
@@ -127,15 +118,54 @@ const ABORT_AND_TIMEOUT = new Set([FAILURE.aborted, FAILURE.timeout])
  * otherwise hang the launch, and a value outside the range is a typo whose
  * intent is unknowable, so the default is the honest response.
  *
+ * This deliberately differs from the official shell, which exits with an error
+ * on an unusable value. Here the launch is not worth losing over a typo in a
+ * timeout, so the value is replaced and the substitution is reported by
+ * {@link loginShellTimeoutFallback} — a fallback the user can see, rather than
+ * either a silent one or a refusal to start.
+ *
  * @param {NodeJS.ProcessEnv} env - this process's environment
  * @returns {number} milliseconds per candidate
  */
 export function resolveLoginShellConfig(env) {
-  const raw = env.DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS
-  if (raw === undefined || raw === '') return 10_000
+  return parseLoginShellTimeout(env.DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS) ?? 10_000
+}
+
+/**
+ * Parses a configured deadline, or returns `null` when it cannot be honoured.
+ *
+ * One predicate for both callers keeps the "is this usable" question from being
+ * answered twice and drifting: the resolver asks it to pick a number, the
+ * fallback reporter asks it to decide whether anything was replaced.
+ *
+ * @param {string | undefined} raw
+ * @returns {number | null} milliseconds, or `null` when absent or unusable
+ */
+function parseLoginShellTimeout(raw) {
+  if (raw === undefined || raw === '') return null
   const value = Number(raw)
-  if (!Number.isSafeInteger(value) || value < 1000 || value > 2_147_483_647) return 10_000
+  if (!Number.isSafeInteger(value) || value < 1000 || value > 2_147_483_647) return null
   return value
+}
+
+/**
+ * Describes the timeout substitution, or returns `null` when the configured
+ * value was used as written.
+ *
+ * The caller logs this. Keeping the decision and its reporting separate is what
+ * lets {@link resolveLoginShellConfig} stay a pure lookup while the warning
+ * still appears where the other launch diagnostics are printed.
+ *
+ * @param {NodeJS.ProcessEnv} env - this process's environment
+ * @returns {string | null} a message for the user, or `null` when nothing was replaced
+ */
+export function loginShellTimeoutFallback(env) {
+  const raw = env.DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS
+  // Absent means the default was intended, not substituted.
+  if (raw === undefined || raw === '') return null
+  if (parseLoginShellTimeout(raw) !== null) return null
+  // Present and rejected: either not a whole number, or outside the range.
+  return `DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS is not a whole number of milliseconds from 1000 through 2147483647, using 10000 instead (got ${JSON.stringify(raw)})`
 }
 
 /**
@@ -331,9 +361,12 @@ export async function readLoginShellEnvironment(base, timeoutMs, options = {}) {
         continue
       }
       failures.push({ shell, reason: result })
-      // An abort is the caller's decision and a timeout already spent this
-      // shell's budget; neither is improved by trying another mode or shell.
-      if (ABORT_AND_TIMEOUT.has(result)) return { environment: base, failures }
+      // An abort is the caller's decision; a timeout only costs this candidate
+      // its deadline and the next shell may still work. Both end the *mode*
+      // loop for this shell: a timed-out login probe would just burn another
+      // deadline in interactive mode.
+      if (result === FAILURE.aborted) return { environment: base, failures }
+      if (result === FAILURE.timeout) break
     }
     if (succeeded) {
       return { environment: mergeLoginShellEnvironment(base, merged), failures }

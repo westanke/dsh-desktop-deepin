@@ -184,6 +184,49 @@ describe(
       )
     })
 
+    it('activates the account row carrying the desktop platform', async () => {
+      // The account plugin's config schema accepts only darwin/win32/linux. A bad
+      // value does not stop the launch: the kernel prints
+      //   warning: 1 entry did not activate
+      //   deepseek-account (...): ValidationError: invalid config: ...
+      // and serves the UI anyway, so the account surface vanishes silently. This
+      // asserts the composed overlay is one the kernel actually activates — the
+      // unit tests can only assert the YAML the shell writes, not that it loads.
+      const patchPath = join(workspace, 'shell-account.patch.yml')
+      const platform = /** @type {'darwin' | 'win32' | 'linux' | undefined} */ (
+        ['darwin', 'win32', 'linux'].find((known) => known === process.platform)
+      )
+      assert.ok(platform, `this test needs a supported platform, got ${process.platform}`)
+      await writeFile(patchPath, serialisePatch(buildShellPatch({ desktopPlatform: platform })), 'utf8')
+
+      const port = await findFreePort()
+      const args = buildKernelArgs({ binPath, port, patchFiles: [patchPath] })
+      const probe = new KernelProcess()
+      probe.start({ nodePath: pinnedNodePath() ?? process.execPath, args, env: buildKernelEnv({ parentEnv: process.env, dshHome: home }), cwd: workspace })
+
+      const readiness = await waitForReady({
+        url: `http://127.0.0.1:${port}/`,
+        isCurrent: () => probe.isRunning(),
+        probe: (url, signal) => httpProbe(
+          probe.webToken() === null ? url : `${url.replace(/\/+$/, '')}/?token=${probe.webToken()}`,
+          signal,
+        ),
+        timeoutMs: STARTUP_BUDGET_MS,
+      })
+      const output = probe.logText()
+      await probe.stop()
+
+      assert.equal(readiness.ok, true, `kernel never became ready:\n${output.slice(-2000)}`)
+      assert.ok(
+        !output.includes('did not activate'),
+        `the account row must load, not be dropped at validation:\n${output.slice(-2000)}`,
+      )
+      assert.ok(
+        !output.includes('deepseek-account') || !output.includes('ValidationError'),
+        `the account row was rejected by its own schema:\n${output.slice(-2000)}`,
+      )
+    })
+
     it('stops the process tree on shutdown', async () => {
       const running = /** @type {KernelProcess} */ (kernel)
       const { pid } = running

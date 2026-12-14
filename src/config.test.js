@@ -1,6 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildConfig, resetConfigCache, getConfig, isInstalledLaunch } from './config.js'
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  CONFIG_PROBLEM,
+  CONFIG_VERSION,
+  buildConfig,
+  readConfigFile,
+  resetConfigCache,
+  getConfig,
+  isInstalledLaunch,
+} from './config.js'
 
 test('buildConfig: defaults win when nothing is provided', () => {
   const cfg = buildConfig()
@@ -114,3 +125,128 @@ function restoreEnv(key, value) {
   if (value === undefined) delete process.env[key]
   else process.env[key] = value
 }
+
+/**
+ * Runs `body` with a scratch directory that is removed afterwards, so the
+ * config reader is exercised against real files without touching the user's.
+ *
+ * @param {(dir: string) => void} body
+ * @returns {void}
+ */
+function withScratchDir(body) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-config-'))
+  try {
+    body(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('readConfigFile: a missing file is not a problem', () => {
+  withScratchDir((dir) => {
+    const read = readConfigFile(join(dir, 'config.json'))
+    assert.deepEqual(read.document, {})
+    // A first run has no file yet; that is normal, not a defect to report.
+    assert.deepEqual(read.problems, [])
+  })
+})
+
+test('readConfigFile: a valid file is returned whole, with no problems', () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    writeFileSync(path, JSON.stringify({ version: CONFIG_VERSION, kernel: { profile: 'desktop' } }))
+    const read = readConfigFile(path)
+    assert.deepEqual(read.problems, [])
+    assert.equal(read.document.kernel.profile, 'desktop')
+  })
+})
+
+test('readConfigFile: malformed JSON is reported as json and yields nothing', () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    writeFileSync(path, '{ "kernel": ')
+    const read = readConfigFile(path)
+    assert.deepEqual(read.document, {})
+    assert.equal(read.problems.length, 1)
+    const [problem] = read.problems
+    assert.ok(problem)
+    assert.equal(problem.kind, CONFIG_PROBLEM.json)
+    assert.equal(problem.path, path)
+  })
+})
+
+test('readConfigFile: valid JSON of the wrong shape is reported as structure', () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    // Valid JSON, but a settings document must be an object.
+    for (const body of ['[]', '"kernel"', 'null', '42']) {
+      writeFileSync(path, body)
+      const read = readConfigFile(path)
+      assert.deepEqual(read.document, {}, `document for ${body}`)
+      assert.equal(read.problems.length, 1, `problems for ${body}`)
+      const [problem] = read.problems
+      assert.ok(problem)
+      assert.equal(problem.kind, CONFIG_PROBLEM.structure, `kind for ${body}`)
+    }
+  })
+})
+
+test('readConfigFile: an unknown version is refused rather than guessed at', () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    writeFileSync(path, JSON.stringify({ version: '2', kernel: { profile: 'desktop' } }))
+    const read = readConfigFile(path)
+    assert.deepEqual(read.document, {})
+    assert.equal(read.problems.length, 1)
+    const [problem] = read.problems
+    assert.ok(problem)
+    assert.equal(problem.kind, CONFIG_PROBLEM.version)
+  })
+})
+
+test('readConfigFile: one bad field is dropped, the rest of the file stands', () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        kernel: { directoryPicker: 'native', exitPolicy: 'whenever', profile: 'desktop' },
+        browser: { openLinksInSystemBrowser: false },
+      }),
+    )
+    const read = readConfigFile(path)
+    // A typo in one setting must not silently revert every other setting.
+    assert.equal(read.document.kernel.directoryPicker, 'native')
+    assert.equal(read.document.kernel.profile, 'desktop')
+    assert.equal(read.document.browser.openLinksInSystemBrowser, false)
+    assert.equal('exitPolicy' in read.document.kernel, false)
+    assert.equal(read.problems.length, 1)
+    const [problem] = read.problems
+    assert.ok(problem)
+    assert.equal(problem.kind, CONFIG_PROBLEM.field)
+    assert.equal(problem.field, 'kernel.exitPolicy')
+  })
+})
+
+test('readConfigFile: an unreadable file is reported as read', { skip: process.getuid?.() === 0 }, () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    writeFileSync(path, '{}')
+    chmodSync(path, 0o000)
+    const read = readConfigFile(path)
+    assert.deepEqual(read.document, {})
+    assert.equal(read.problems.length, 1)
+    const [problem] = read.problems
+    assert.ok(problem)
+    assert.equal(problem.kind, CONFIG_PROBLEM.read)
+  })
+})
+
+test('readConfigFile: reading never creates the file', () => {
+  withScratchDir((dir) => {
+    const path = join(dir, 'config.json')
+    readConfigFile(path)
+    // Reading is not initialisation: the official shell only writes on save.
+    assert.equal(existsSync(path), false)
+  })
+})

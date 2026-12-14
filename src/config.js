@@ -185,21 +185,173 @@ export function buildConfig(shipped = {}, user = {}) {
 }
 
 /**
- * Reads and JSON-parses a config file, returning `{}` if it is absent or broken
- * (a broken user file must never crash the shell — it just gets ignored).
+ * The config document generation this shell understands.
+ *
+ * The official shell's settings file carries `"version": "1"` and refuses to
+ * interpret anything else. This shell's `config.json` never had a version field,
+ * so its absence means "the only generation there has ever been" and is accepted;
+ * a *present* value the shell does not know is reported as an unsupported version
+ * rather than guessed at, so a file written by a future shell is not silently
+ * applied with these rules.
+ */
+export const CONFIG_VERSION = '1'
+
+/** Why a config file could not be used. */
+export const CONFIG_PROBLEM = Object.freeze({
+  /** The file exists but could not be read (permissions, I/O). */
+  read: 'read',
+  /** The bytes are not JSON. */
+  json: 'json',
+  /** Valid JSON, but not an object — an array, `null`, a string. */
+  structure: 'structure',
+  /** A `version` the shell does not understand. */
+  version: 'version',
+  /** One field has a value the shell will not use; the rest of the file stands. */
+  field: 'field',
+})
+
+/**
+ * A constrained field: `check` says whether a value is usable. The parser
+ * cannot express "positive integer" or "one of these strings", so the fields
+ * that carry a closed set of values are listed here. Anything not listed is
+ * taken as-is, exactly as before.
+ *
+ * @type {ReadonlyArray<{ section: string, key: string, check: (value: unknown) => boolean }>}
+ */
+const CONSTRAINED_FIELDS = Object.freeze([
+  {
+    section: 'kernel',
+    key: 'directoryPicker',
+    check: (value) => value === 'auto' || value === 'browse' || value === 'native',
+  },
+  { section: 'kernel', key: 'profile', check: (value) => typeof value === 'string' && value !== '' },
+  { section: 'kernel', key: 'homeSubdir', check: (value) => typeof value === 'string' && value !== '' },
+  {
+    section: 'kernel',
+    key: 'exitPolicy',
+    check: (value) => value === 'ask-always' || value === 'quit-immediately',
+  },
+  { section: 'browser', key: 'openLinksInSystemBrowser', check: (value) => typeof value === 'boolean' },
+  { section: 'updates', key: 'enabled', check: (value) => typeof value === 'boolean' },
+  { section: 'updates', key: 'startupCheck', check: (value) => typeof value === 'boolean' },
+  { section: 'updates', key: 'autoDownload', check: (value) => typeof value === 'boolean' },
+  {
+    section: 'updates',
+    key: 'provider',
+    check: (value) => value === 'auto' || value === 'github' || value === 'gitee',
+  },
+  {
+    section: 'updates',
+    key: 'startupCheckTimeoutMs',
+    check: (value) => Number.isInteger(value) && Number(value) > 0,
+  },
+])
+
+/**
+ * @typedef {object} ConfigProblem
+ * @property {string} kind - one of {@link CONFIG_PROBLEM}
+ * @property {string} path - the file the problem came from, never its contents
+ * @property {string} [field] - `section.key`, for a single-field problem
+ * @property {string} [message] - the underlying error, when there is one
+ */
+
+/**
+ * @typedef {object} ConfigRead
+ * @property {Record<string, any>} document - usable fields only; `{}` when the
+ *   file is missing, unreadable, or rejected outright
+ * @property {ConfigProblem[]} problems - everything wrong with the file, in
+ *   the order it was found
+ */
+
+/**
+ * Reads one config file and classifies whatever is wrong with it.
+ *
+ * The five states the official shell distinguishes are all reported here rather
+ * than collapsed into "no config": a missing file, an unreadable one, malformed
+ * JSON, a document of the wrong shape, an unsupported `version`, and a single
+ * field whose value is unusable. The last one does **not** discard the file —
+ * only the offending field is dropped, so a typo in one setting cannot silently
+ * revert every other setting the user wrote.
+ *
+ * Reading never creates the file and never repairs it.
+ *
+ * @param {string} path
+ * @returns {ConfigRead}
+ */
+export function readConfigFile(path) {
+  /** @type {ConfigProblem[]} */
+  const problems = []
+  if (!existsSync(path)) return { document: {}, problems }
+
+  let raw
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch (error) {
+    problems.push({
+      kind: CONFIG_PROBLEM.read,
+      path,
+      message: error instanceof Error ? error.message : String(error),
+    })
+    return { document: {}, problems }
+  }
+
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    // The syntax error can quote the file's contents, so only the category and
+    // the path are kept.
+    problems.push({ kind: CONFIG_PROBLEM.json, path })
+    return { document: {}, problems }
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    problems.push({ kind: CONFIG_PROBLEM.structure, path })
+    return { document: {}, problems }
+  }
+
+  if ('version' in parsed && parsed.version !== CONFIG_VERSION) {
+    // A newer generation may mean different semantics for the same key names;
+    // applying it with these rules would be a guess.
+    problems.push({ kind: CONFIG_PROBLEM.version, path })
+    return { document: {}, problems }
+  }
+
+  /** @type {Record<string, any>} */
+  const document = { ...parsed }
+  for (const { section, key, check } of CONSTRAINED_FIELDS) {
+    const group = document[section]
+    if (typeof group !== 'object' || group === null || Array.isArray(group)) continue
+    if (!(key in group)) continue
+    if (check(group[key])) continue
+    // Drop just this key: the rest of the section and the rest of the file stay.
+    const { [key]: _dropped, ...rest } = group
+    document[section] = rest
+    problems.push({ kind: CONFIG_PROBLEM.field, path, field: `${section}.${key}` })
+  }
+  return { document, problems }
+}
+
+/**
+ * Reads a config file and logs anything wrong with it.
+ *
+ * A broken user file must never crash the shell — it is reported and ignored,
+ * exactly as before. The classification exists so the log says *which* kind of
+ * broken it is, and so a single bad field no longer takes the whole file with it.
  *
  * @param {string} path
  * @returns {Record<string, any>}
  */
 function loadJson(path) {
-  if (!existsSync(path)) return {}
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'))
-  } catch (error) {
-    console.warn(`config file could not be parsed, ignoring (${path}): ${error instanceof Error ? error.message : String(error)}`)
-    return {}
+  const { document, problems } = readConfigFile(path)
+  for (const problem of problems) {
+    const where = problem.field === undefined ? '' : ` (${problem.field})`
+    const detail = problem.message === undefined ? '' : `: ${problem.message}`
+    console.warn(`config file ${problem.kind} problem${where}, ignoring that part (${problem.path})${detail}`)
   }
+  return document
 }
+
 
 /** @type {ReturnType<typeof buildConfig> | null} */
 let loaded = null

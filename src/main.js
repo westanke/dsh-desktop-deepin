@@ -23,14 +23,14 @@ import { KernelSupervisor } from './kernel-supervisor.js'
 import { errorPageHtml, loadingPageHtml } from './loading-page.js'
 import { getConfig, isInstalledLaunch } from './config.js'
 import { buildKernelArgs, buildKernelEnv, isSupportedNodeVersion } from './kernel-runtime.js'
-import { readLoginShellEnvironment, resolveLoginShellConfig } from './login-shell-environment.js'
+import { readLoginShellEnvironment, resolveLoginShellConfig, loginShellTimeoutFallback } from './login-shell-environment.js'
 import { COMMAND_NAME, describeCommand, installCommand, reclaimLegacyCommands, uninstallCommand } from './cli-command.js'
 import { familyMarkerEnv, markerValueFor, reapOrphans } from './orphan-reaper.js'
 import { nodeBinaryName } from './node-runtime.js'
 import { httpProbe, waitForReady } from './readiness.js'
 import { shouldUseBrowsePicker } from './directory-picker.js'
 import { buildAppMenuTemplate } from './app-menu.js'
-import { buildShellPatch, serialisePatch } from './shell-patch.js'
+import { buildShellPatch, serialisePatch, desktopPlatformFor } from './shell-patch.js'
 import { writeConfigFile } from './config-file.js'
 import { denyUnexpectedPermissions } from './permissions.js'
 import { DesktopBrowserGuests } from './browser-guests.js'
@@ -1012,6 +1012,10 @@ async function preferredPort(host) {
 async function readLaunchEnvironment() {
   if (process.platform === 'win32') return { ...process.env }
   const timeoutMs = resolveLoginShellConfig(process.env)
+  // A rejected value falls back to the default so the launch still happens; the
+  // substitution is reported instead of being silent, since the user wrote it.
+  const timeoutFallback = loginShellTimeoutFallback(process.env)
+  if (timeoutFallback !== null) console.warn(timeoutFallback)
   const { environment, failures } = await readLoginShellEnvironment(process.env, timeoutMs)
   if (failures.length > 0) {
     const detail = failures.map((failure) => `${failure.shell} (${failure.reason})`).join(', ')
@@ -1124,6 +1128,13 @@ async function startKernel() {
     // false` keeps the in-app sidebar browser as the destination. A missing
     // key (older shipped config) falls through to the DEFAULTS value, `true`.
     openLinksInSystemBrowser: getConfig().browser?.openLinksInSystemBrowser !== false,
+    // The account plugin identifies this app to the DeepSeek Platform as a
+    // native desktop client. The kernel only derives the value for its own
+    // `desktop` profile, and this shell runs `web`, so it is passed here.
+    // On an operating system the plugin does not accept, the entry is left out
+    // rather than made invalid: the shell still starts, and account requests
+    // identify as web, which is what they did before.
+    desktopPlatform: desktopPlatformFor(process.platform),
   })
   /** @type {string[]} */
   const patchFiles = []

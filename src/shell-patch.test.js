@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { describe, it } from 'node:test'
-import { buildShellPatch, serialisePatch } from './shell-patch.js'
+import { buildShellPatch, serialisePatch, DESKTOP_PLATFORMS } from './shell-patch.js'
 
 describe('buildShellPatch', () => {
   it('is empty by default, so the kernel keeps its own defaults', () => {
@@ -84,6 +84,51 @@ describe('buildShellPatch', () => {
     // If upstream replaces the implementation, this entry should stop matching rather
     // than reshape a row nobody reasoned about.
     assert.ok(disable?.name?.startsWith('@deepseek-ai/'))
+  })
+
+  describe('desktop platform', () => {
+    it('reports the operating system to the account plugin', () => {
+      // The kernel derives this only for its own `desktop` profile. This shell runs
+      // `web`, so without this entry every account and Platform request carries
+      // `x-client-platform: web` and no desktop-only behaviour applies.
+      const row = buildShellPatch({ desktopPlatform: 'linux' })
+        .find((entry) => entry.id === 'deepseek-account')
+      assert.ok(row, 'a deepseek-account row must be present')
+      assert.equal(row.name, '@deepseek-ai/dsh-deepseek-account')
+      assert.deepEqual(row.config, { desktopPlatform: 'linux' })
+    })
+
+    it('accepts every platform the plugin knows', () => {
+      for (const platform of DESKTOP_PLATFORMS) {
+        const row = buildShellPatch({ desktopPlatform: platform })
+          .find((entry) => entry.id === 'deepseek-account')
+        assert.deepEqual(row?.config, { desktopPlatform: platform })
+      }
+    })
+
+    it('leaves the row alone when no platform is given', () => {
+      // An unsupported operating system must still start: it falls back to the web
+      // identity it had before, rather than failing the whole patch row.
+      assert.equal(
+        buildShellPatch({}).some((entry) => entry.id === 'deepseek-account'),
+        false,
+      )
+    })
+
+    it('refuses a platform the plugin would reject', () => {
+      // A bad value here would make the kernel reject the row and take the account
+      // surface down, so it is refused where the reason is visible.
+      // @ts-expect-error - deliberately violating the type to prove the runtime guard holds
+      assert.throws(() => buildShellPatch({ desktopPlatform: 'freebsd' }), RangeError)
+      // @ts-expect-error - an empty string is the other shape a bad caller produces
+      assert.throws(() => buildShellPatch({ desktopPlatform: '' }), RangeError)
+    })
+
+    it('serialises to a patch the kernel can read back', () => {
+      const yaml = serialisePatch(buildShellPatch({ desktopPlatform: 'linux' }))
+      assert.ok(yaml.includes("id: 'deepseek-account'"))
+      assert.ok(yaml.includes("'desktopPlatform': 'linux'"))
+    })
   })
 })
 

@@ -11,6 +11,7 @@ import { after, describe, it } from 'node:test'
 import {
   FAILURE,
   loginShellCandidates,
+  loginShellTimeoutFallback,
   mergeLoginShellEnvironment,
   parseLoginShellOutput,
   readLoginShellEnvironment,
@@ -114,6 +115,26 @@ describe('resolveLoginShellConfig', () => {
   it('accepts a bound inside the safe range', () => {
     assert.equal(resolveLoginShellConfig({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: '2500' }), 2500)
     assert.equal(resolveLoginShellConfig({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: '60000' }), 60_000)
+  })
+
+  it('reports a substitution instead of making it silently', () => {
+    // The official shell exits on an unusable value. This one keeps the launch
+    // and says what it used instead, so a typo is visible without being fatal.
+    for (const raw of ['0', '999', '2147483648', 'abc', '1.5']) {
+      const message = loginShellTimeoutFallback({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: raw })
+      assert.ok(message, `${raw} must be reported`)
+      assert.match(message, /using 10000 instead/)
+      assert.ok(message.includes(JSON.stringify(raw)), `${raw} must be quoted back`)
+    }
+  })
+
+  it('stays quiet when the value is used as written', () => {
+    assert.equal(loginShellTimeoutFallback({}), null)
+    assert.equal(loginShellTimeoutFallback({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: '' }), null)
+    assert.equal(loginShellTimeoutFallback({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: '2500' }), null)
+    assert.equal(loginShellTimeoutFallback({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: '60000' }), null)
+    // An explicit 10000 is the same value, but it was not substituted.
+    assert.equal(loginShellTimeoutFallback({ DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS: '10000' }), null)
   })
 
   it('falls back rather than trusting a value outside the range', () => {
@@ -271,5 +292,63 @@ describe('nvm installed only in ~/.bashrc', () => {
       (environment.PATH ?? '').startsWith(nvmBin),
       `the nvm directory must lead PATH, got: ${environment.PATH}`,
     )
+  })
+})
+
+/**
+ * A shell whose rc file hangs must cost one deadline, not the whole read. The
+ * official shell records the timeout, kills the process group, and moves on to
+ * the next candidate; these tests pin that behaviour down without depending on
+ * any real rc file.
+ */
+describe('a candidate that times out', () => {
+  /** @type {string} */
+  let dir
+  /** @type {string} */
+  let hanging
+  /** @type {string} */
+  let healthy
+
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'dsh-shell-timeout-'))
+    hanging = join(dir, 'hanging.sh')
+    healthy = join(dir, 'healthy.sh')
+    // Ignores its flags and never finishes: the probe's deadline is what ends it.
+    writeFileSync(hanging, '#!/bin/sh\nsleep 30\n', { mode: 0o755 })
+    // Prints a dump the way a real login shell would, so the next candidate can
+    // be told apart from the one that timed out.
+    writeFileSync(
+      healthy,
+      `#!/bin/sh\nprintf '\\0${DELIMITER}\\0PATH=/healthy/bin\\0${DELIMITER}\\0'\n`,
+      { mode: 0o755 },
+    )
+  } catch {
+    dir = ''
+    hanging = ''
+    healthy = ''
+  }
+
+  after(() => {
+    if (dir !== '') rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('moves on to the next candidate instead of giving up', async () => {
+    const { environment, failures } = await readLoginShellEnvironment(
+      { PATH: '/usr/bin:/bin' },
+      1000,
+      { platform: 'linux', shells: [hanging, healthy] },
+    )
+    assert.equal(environment.PATH, '/healthy/bin', 'the healthy shell must still be read')
+    assert.deepEqual(failures, [{ shell: hanging, reason: FAILURE.timeout }])
+  })
+
+  it('does not spend a second deadline on the same shell', async () => {
+    // A timed-out login probe would only hang again in interactive mode, so the
+    // candidate is abandoned after one timeout rather than two.
+    const { failures } = await readLoginShellEnvironment({ PATH: '/usr/bin' }, 1000, {
+      platform: 'linux',
+      shells: [hanging],
+    })
+    assert.equal(failures.length, 1, 'one timeout per candidate, not one per probe mode')
   })
 })

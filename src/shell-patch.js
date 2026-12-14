@@ -28,6 +28,23 @@
  * @property {PatchEntry[]} [insert]
  */
 
+/** The operating systems the account plugin accepts as a native desktop client. */
+/** @type {ReadonlyArray<'darwin' | 'win32' | 'linux'>} */
+export const DESKTOP_PLATFORMS = Object.freeze(['darwin', 'win32', 'linux'])
+
+/**
+ * Narrows `process.platform` to a platform the account plugin accepts.
+ *
+ * Anything else yields `undefined`, which leaves the account row untouched: the
+ * shell still starts and keeps identifying as a web client, as it did before.
+ *
+ * @param {string} platform
+ * @returns {'darwin' | 'win32' | 'linux' | undefined}
+ */
+export function desktopPlatformFor(platform) {
+  return DESKTOP_PLATFORMS.find((known) => known === platform)
+}
+
 /**
  * Builds the shell's patch list.
  *
@@ -49,6 +66,10 @@
  *   to the OS default browser instead of the in-app sidebar browser. The Chat client
  *   resolves this from its `ui-chat` config field `linkOpening`; the kernel default is
  *   `sidebar`, so a desktop shell declares `new-tab` here.
+ * @param {'darwin' | 'win32' | 'linux'} [options.desktopPlatform] - this machine's
+ *   operating system, reported to the DeepSeek Platform as a native desktop client.
+ *   The kernel derives the same value itself, but only for its own `desktop` profile;
+ *   this shell runs the `web` profile, so it has to state the value here.
  * @returns {PatchEntry[]}
  */
 export function buildShellPatch({
@@ -56,9 +77,24 @@ export function buildShellPatch({
   enableSidebarBrowser = false,
   documentPreviewPageLines,
   openLinksInSystemBrowser = false,
+  desktopPlatform,
 } = {}) {
   /** @type {PatchEntry[]} */
   const entries = []
+
+  if (desktopPlatform !== undefined && !DESKTOP_PLATFORMS.includes(desktopPlatform)) {
+    // The account plugin's schema accepts only these three. A value outside them
+    // does not fail the launch — measured against the bundled 0.3.0-rc.1 kernel,
+    // the row is simply not activated and the run prints
+    //   warning: 1 entry did not activate
+    //   deepseek-account (...): ValidationError: invalid config: ...
+    // while the shell comes up normally. That is the worse failure: the account
+    // surface disappears with no visible error, so refuse here where the caller
+    // can see the reason.
+    throw new RangeError(
+      `desktopPlatform must be one of ${DESKTOP_PLATFORMS.join(', ')}, got ${String(desktopPlatform)}`,
+    )
+  }
 
   if (enableSidebarBrowser) {
     // The web bundle ships the tab but gates it on `profileContext.name === 'desktop'`.
@@ -131,6 +167,29 @@ export function buildShellPatch({
           name: '@deepseek-ai/dsh-client-ui-directory-picker-browse',
         },
       ],
+    })
+  }
+
+  if (desktopPlatform !== undefined) {
+    // The account plugin reports `x-client-platform: web` unless it is told the
+    // operating system, and the kernel only tells it for the `desktop` profile.
+    // Its own bundle patch (0.3.0-rc.1) reads
+    //   desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' &&
+    //     ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
+    // This shell runs the `web` profile — that is what mounts the browser surface
+    // it loads — so the expression yields null and every account and Platform
+    // request identifies the app as a web client. The Platform's own desktop-only
+    // behaviour (device registration, client compatibility, forced-update checks)
+    // then never applies, which is what this entry fixes.
+    //
+    // `config` replaces the row's whole config object, and the kernel's default
+    // config for this row is exactly this one field, so nothing else is lost.
+    // Re-check `@deepseek-ai/dsh-base/cordis.patch.yml` on a kernel upgrade: a new
+    // default field there would be dropped by this entry.
+    entries.push({
+      id: 'deepseek-account',
+      name: '@deepseek-ai/dsh-deepseek-account',
+      config: { desktopPlatform },
     })
   }
 
