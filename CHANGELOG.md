@@ -6,6 +6,39 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 变更
+
+- **内核升到 `0.3.0-rc.1`**，`upstream.lock.json` 的 `kernel.version` / `integrity` 同步更新。
+  新的内核 `dsh.bundle.patch` 可以是一个数组（`dsh-web-app` 现在带
+  `cordis.patch.yml` + 五个 `presets/*.patch.yml`），由内核自身解析，社区壳无需改动；
+  `dsh-base` 与 `dsh-web-app` 两份 `cordis.patch.yml` 均已在
+  `resources/kernel/node_modules/` 下确认存在。
+
+- **私有 Node Runtime 升到 `v24.24.0`**（原 `v22.22.0`）。`0.3.0-rc.1` 的
+  `engines.node` 是 `^24.22.3 || >=26.13.1`，旧的 22.22.0 只会告警 `EBADENGINE`；
+  现在 bundled 运行时与上游声明的引擎一致。四个平台加 `linux-arm64` 的 sha256
+  均取自 nodejs.org 的 `SHASUMS256.txt`。
+
+- **随包插件改为跟随最新版本，不再锁死**。`upstream.lock.json#shippedPlugins`
+  的条目只保留 `description`，安装时取 registry 的 `latest`；如果某条被重新加上
+  `version`（可再加 `integrity`），安装与校验会按旧的锁定路径走，作为应急回退。
+  已经安装的内核在快速路径上会向 registry 询问一次最新版本：落后就只重装该插件，
+  不重装整棵内核树——原先的快速路径会把「内核已装」当成「一切就绪」，插件永远
+  停在旧版。
+  `dshmarket` 由此从 1.20.0 一路跟到 1.88.2，`SHIPPED_PLUGIN_PATCHES` 的补丁基线
+  在 1.88.2 上仍逐字匹配。
+
+### 修复
+
+- **`npm run kernel:install` 被用户自己的 `allow-scripts` 配置打断**
+  `npm run` 会把 shell 里的 `npm_config_allow_scripts` 注入子进程，子 npm 视其为
+  显式 `--allow-scripts` 并以 `EALLOWSCRIPTS` 拒绝。安装脚本现在为每个 npm 子进程
+  剥掉该变量——脚本策略本来就写在 payload manifest 的 `allowScripts: {}` 里。
+
+- **"已安装即跳过"的快速路径漏打插件补丁**
+  `kernel:install` 的快速路径只做校验、不调用 `patchShippedPlugins()`，于是重装
+  内核后每次重建都带着未打补丁的 `dshmarket`。现在该路径同样打补丁。
+
 ## [0.2.25] — 2026-12-07
 
 ### 修复

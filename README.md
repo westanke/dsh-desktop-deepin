@@ -560,8 +560,13 @@ npm `latest`，发现已安装内核更旧时发一次托盘通知；离线或 r
 
 | 模式 | 内核版本 | 状态 |
 |---|---|---|
-| bundled（deb 安装目录自带） | **`0.2.0-rc.2`**（`upstream.lock.json` 唯一真相源，sha512 校验） | 已验证；升级需显式改锁 |
+| bundled（deb 安装目录自带） | **`0.3.0-rc.1`**（`upstream.lock.json` 唯一真相源，sha512 校验） | 已验证；升级需显式改锁 |
 | system（用本机已装的 `dsh`） | **任意**，含 `0.2.1-rc.2` | 已做静态接口核对，待真机回归 |
+
+**0.3.0-rc.1 的运行时要求**：该内核的 `engines.node` 是 `^24.22.3 || >=26.13.1`，高于本壳自身
+的 Node 下限 22.15.0。因此 `upstream.lock.json` 的私有 Node Runtime 同步升到 **v24.24.0**
+（bundled 模式用这个）；系统内核模式下若本机 Node 低于 24.22.3，npm 会告警 `EBADENGINE`，
+虽然通常仍能启动，但已不在上游测试过的组合内，建议把本机 Node 一并升级。
 
 对 DSH `0.2.1-rc.2` 的核对结论：壳不依赖任何 `@deepseek-ai/*` npm 包（壳的 `package.json` 无
 `@deepseek-ai` 依赖，内核版本与壳的依赖树完全脱钩），CLI 面（`--profile web` / `--patch` /
