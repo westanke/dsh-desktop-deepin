@@ -135,3 +135,92 @@ test('newerRelease prefers the higher version and GitHub on a tie', () => {
   assert.ok(tied)
   assert.equal(newerRelease(gh, tied), gh)
 })
+
+test('ignores packages from another release on the same page', () => {
+  // Seen in the wild: an upload that swept a stale release/ directory put
+  // 0.2.24 and 0.2.25 packages on the v0.2.26 page. Matching the architecture
+  // is exactly what makes them look right, so the version has to be checked.
+  const release = parseGithubRelease({
+    ...github,
+    tag_name: 'v0.2.26',
+    html_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/tag/v0.2.26',
+    assets: [
+      {
+        name: 'DeepSeek-Harness-Desktop-0.2.24-amd64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.2.26/DeepSeek-Harness-Desktop-0.2.24-amd64.deb',
+        size: 1,
+      },
+      {
+        name: 'DeepSeek-Harness-Desktop-0.2.25-amd64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.2.26/DeepSeek-Harness-Desktop-0.2.25-amd64.deb',
+        size: 1,
+      },
+      {
+        name: 'DeepSeek-Harness-Desktop-0.2.26-amd64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.2.26/DeepSeek-Harness-Desktop-0.2.26-amd64.deb',
+        size: 1,
+      },
+      {
+        name: 'DeepSeek-Harness-Desktop-0.2.26-arm64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.2.26/DeepSeek-Harness-Desktop-0.2.26-arm64.deb',
+        size: 1,
+      },
+    ],
+  }, { owner: 'westanke', repo: 'dsh-desktop-deepin' })
+  assert.ok(release)
+  assert.equal(selectDebAsset(release, { arch: 'x64' })?.name, 'DeepSeek-Harness-Desktop-0.2.26-amd64.deb')
+  assert.equal(selectDebAsset(release, { arch: 'arm64' })?.name, 'DeepSeek-Harness-Desktop-0.2.26-arm64.deb')
+})
+
+test('refuses a page that only carries another version', () => {
+  const release = parseGithubRelease({
+    ...github,
+    tag_name: 'v0.2.26',
+    html_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/tag/v0.2.26',
+    assets: [
+      {
+        name: 'DeepSeek-Harness-Desktop-0.2.24-amd64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.2.26/DeepSeek-Harness-Desktop-0.2.24-amd64.deb',
+        size: 1,
+      },
+    ],
+  }, { owner: 'westanke', repo: 'dsh-desktop-deepin' })
+  assert.ok(release)
+  assert.equal(selectDebAsset(release, { arch: 'x64' }), null)
+})
+
+test('an unversioned filename is still accepted', () => {
+  // Nothing in the name contradicts the release, so it is not a downgrade
+  // risk — and refusing it would break anyone publishing without a version.
+  const release = parseGithubRelease({
+    ...github,
+    tag_name: 'v0.2.26',
+    html_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/tag/v0.2.26',
+    assets: [
+      {
+        name: 'deepseek-harness-desktop-amd64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.2.26/deepseek-harness-desktop-amd64.deb',
+        size: 1,
+      },
+    ],
+  }, { owner: 'westanke', repo: 'dsh-desktop-deepin' })
+  assert.ok(release)
+  assert.equal(selectDebAsset(release, { arch: 'x64' })?.name, 'deepseek-harness-desktop-amd64.deb')
+})
+
+test('a prerelease version in the filename matches its release', () => {
+  const release = parseGithubRelease({
+    ...github,
+    tag_name: 'v0.3.0-rc.1',
+    html_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/tag/v0.3.0-rc.1',
+    assets: [
+      {
+        name: 'DeepSeek-Harness-Desktop-0.3.0-rc.1-amd64.deb',
+        browser_download_url: 'https://github.com/westanke/dsh-desktop-deepin/releases/download/v0.3.0-rc.1/DeepSeek-Harness-Desktop-0.3.0-rc.1-amd64.deb',
+        size: 1,
+      },
+    ],
+  }, { owner: 'westanke', repo: 'dsh-desktop-deepin' })
+  assert.ok(release)
+  assert.equal(selectDebAsset(release, { arch: 'x64' })?.name, 'DeepSeek-Harness-Desktop-0.3.0-rc.1-amd64.deb')
+})

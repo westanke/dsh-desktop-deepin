@@ -39,6 +39,8 @@ if (!repo) fail('ATOMGIT_REPOSITORY 未设置')
 if (!/^v/.test(ref)) fail(`仅 tag（v*）触发发布，当前 ref=${ref || '(空)'}`)
 
 const tag = ref
+/** The version the tag names, e.g. `v0.2.26` → `0.2.26`. */
+const version = tag.replace(/^v/i, '')
 const api = `${apiBase}/api/v5/repos/${repo}`
 
 /**
@@ -126,6 +128,34 @@ async function upload(file) {
   console.log(`✔ 已上传 ${name}`)
 }
 
+/**
+ * Whether an asset filename carries the release's own version.
+ *
+ * `release/` is a scratch directory that accumulates whatever the last few
+ * builds left behind, so a naive "upload every .deb" shipped 0.2.24 and 0.2.25
+ * packages onto the v0.2.26 page — where the update picker, which matches on
+ * architecture, could hand an amd64 user the older build. Only the packages
+ * named for this release are uploaded.
+ *
+ * A filename without any version is kept: it cannot contradict the release,
+ * and refusing it would break a build that does not stamp versions.
+ *
+ * @param {string} name
+ * @param {string} version
+ * @returns {boolean}
+ */
+function belongsToRelease(name, version) {
+  const stem = name.replace(/\.deb$/i, '')
+  const found = /(\d+\.\d+\.\d+)(?:-([A-Za-z]+\d*(?:\.[A-Za-z0-9]+)*))?/.exec(stem)
+  if (found === null) return true
+  const core = found[1]
+  const suffix = found[2]
+  if (core === undefined) return true
+  const arch = new Set(['amd64', 'x64', 'arm64', 'aarch64', 'armhf', 'armv7l', 'i386', 'i686'])
+  const candidate = suffix === undefined || arch.has(suffix.toLowerCase()) ? core : `${core}-${suffix}`
+  return candidate === version
+}
+
 await ensureRelease()
 
 /** @type {string[]} */
@@ -138,7 +168,12 @@ try {
 } catch {
   fail(`找不到产物目录 ${releaseDir}`)
 }
-if (debs.length === 0) fail(`产物目录 ${releaseDir} 下没有 .deb 文件`)
+const stale = debs.filter((file) => !belongsToRelease(basename(file), version))
+if (stale.length > 0) {
+  console.log(`跳过 ${stale.length} 个不属于 ${version} 的旧包：${stale.map((f) => basename(f)).join(', ')}`)
+  debs = debs.filter((file) => belongsToRelease(basename(file), version))
+}
+if (debs.length === 0) fail(`产物目录 ${releaseDir} 下没有属于 ${version} 的 .deb 文件`)
 
 for (const file of debs) {
   const size = (statSync(file).size / 1024 / 1024).toFixed(2)

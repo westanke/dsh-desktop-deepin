@@ -170,7 +170,45 @@ export function isTrustedReleaseAsset(value, provider, owner, repo) {
 }
 
 /**
+ * Extracts a version from an asset filename, e.g.
+ * `DeepSeek-Harness-Desktop-0.2.26-amd64.deb` → `0.2.26`.
+ *
+ * Release pages have been seen carrying more than one version's package (an
+ * upload that swept a stale `release/` directory), so the filename is the only
+ * thing that tells them apart. The shell's own name contains no digit-dot
+ * sequences, so the first `N.N.N` in the name is the package version.
+ *
+ * A prerelease suffix (`-rc.1`) belongs to the version; an architecture suffix
+ * (`-amd64`) does not. Both look like `-word` to a naive pattern, so the suffix
+ * is only kept when it is not one of the architecture words — otherwise
+ * `0.2.26-amd64` would compare unequal to the release's own `0.2.26` and every
+ * correctly built package would be rejected.
+ *
+ * @param {string} name
+ * @returns {string | null}
+ */
+function versionInAssetName(name) {
+  // Strip the extension first: `.deb` is itself a dot-segment, and left in
+  // place it would be captured as part of a prerelease suffix.
+  const stem = name.replace(/\.deb$/i, '')
+  const match = /(\d+\.\d+\.\d+)(?:-([A-Za-z]+\d*(?:\.[A-Za-z0-9]+)*))?/.exec(stem)
+  if (match === null) return null
+  const core = match[1]
+  const suffix = match[2]
+  if (core === undefined) return null
+  if (suffix !== undefined && ARCH_WORDS.has(suffix.toLowerCase())) return core
+  return suffix === undefined ? core : `${core}-${suffix}`
+}
+
+/** Architecture words that may follow a version in an asset filename. */
+const ARCH_WORDS = new Set(['amd64', 'x64', 'arm64', 'aarch64', 'armhf', 'armv7l', 'i386', 'i686'])
+
+/**
  * Picks the `.deb` for `arch` from a release.
+ *
+ * A package whose filename carries a version other than the release's own is
+ * rejected: installing it would silently downgrade the user. An unversioned
+ * filename is still accepted, since nothing about it contradicts the release.
  *
  * @param {ReleaseInfo} release
  * @param {{ arch: string }} options
@@ -178,6 +216,7 @@ export function isTrustedReleaseAsset(value, provider, owner, repo) {
  */
 export function selectDebAsset(release, { arch }) {
   const tokens = archTokens(arch)
+  const releaseVersion = normalizeReleaseVersion(release.version)
   /** @type {Array<{ asset: ReleaseAsset; score: number }>} */
   const candidates = []
   for (const asset of release.assets) {
@@ -186,6 +225,11 @@ export function selectDebAsset(release, { arch }) {
     // Checksums, signatures, and blockmaps are published next to the package
     // and must never be handed to the installer.
     if (/\.(sha256|sha512|sig|asc|blockmap)$/.test(name)) continue
+    // A package from a different release is never the right one, even when the
+    // architecture matches — and matching the architecture is exactly what
+    // would otherwise make it look right.
+    const assetVersion = versionInAssetName(asset.name)
+    if (assetVersion !== null && assetVersion !== releaseVersion) continue
     let score = 0
     if (tokens.some((token) => name.includes(token))) score += 20
     if (name.includes('offline')) score -= 10
