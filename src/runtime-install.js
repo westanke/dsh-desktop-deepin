@@ -37,12 +37,14 @@ export function runtimeDir(home = homedir()) {
 /**
  * The Node version to fetch when none is usable.
  *
- * A current LTS-line release rather than the newest: the kernel is a developer
- * preview and is exercised against stable Node.
+ * The kernel (@deepseek-ai/dsh 0.3.0-rc.2) requires
+ * `^24.22.3 || >=26.13.1`. Pin the low-branch stable release that also matches
+ * `upstream.lock.json`'s bundled Node, so a fresh install does not emit
+ * EBADENGINE the way v24.19.0 did.
  *
  * @type {string}
  */
-export const DEFAULT_NODE_VERSION = 'v24.19.0'
+export const DEFAULT_NODE_VERSION = 'v24.24.0'
 
 /**
  * The Electron version to fetch when none is usable.
@@ -58,7 +60,7 @@ export const DEFAULT_ELECTRON_VERSION = 'v45.3.0'
  * A download URL for one release archive.
  *
  * @param {'node' | 'electron'} kind
- * @param {string} version - e.g. `v24.19.0`
+ * @param {string} version - e.g. `v24.24.0`
  * @param {string} fileName
  * @param {number} [mirrorIndex]
  * @returns {string}

@@ -11,7 +11,7 @@ import {
 
 describe('parseNodeVersion', () => {
   it('accepts the shape process.version actually has', () => {
-    assert.deepEqual(parseNodeVersion('v22.15.0'), { major: 22, minor: 15, patch: 0 })
+    assert.deepEqual(parseNodeVersion('v24.22.3'), { major: 24, minor: 22, patch: 3 })
     assert.deepEqual(parseNodeVersion('24.1.2'), { major: 24, minor: 1, patch: 2 })
   })
 
@@ -22,10 +22,10 @@ describe('parseNodeVersion', () => {
 })
 
 describe('isSupportedNodeVersion', () => {
-  it('accepts the first version that has zstd support and anything newer', () => {
-    assert.equal(isSupportedNodeVersion('v22.15.0'), true)
-    assert.equal(isSupportedNodeVersion('v22.22.0'), true)
-    assert.equal(isSupportedNodeVersion('v24.18.0'), true)
+  it('accepts the kernel floor (24.22.3) and anything newer', () => {
+    assert.equal(isSupportedNodeVersion('v24.22.3'), true)
+    assert.equal(isSupportedNodeVersion('v24.24.0'), true)
+    assert.equal(isSupportedNodeVersion('v26.13.1'), true)
   })
 
   it('rejects the Node bundled with older Electron', () => {

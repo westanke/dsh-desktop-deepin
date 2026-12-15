@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.27] — 2026-12-15
+
+### 修复
+
+- **Node 版本门槛与安装常量不一致**。此前 `0.3.0-rc.1` 升级提交只更新了
+  `upstream.lock.json` 的私有 Node Runtime（v24.24.0）和内核安装脚本，却漏改了壳自身的
+  安装常量：`tools/bootstrap.sh` 的 `NODE_WANT` 与 `src/runtime-install.js` 的
+  `DEFAULT_NODE_VERSION` 仍是 **v24.19.0**。内核 `@deepseek-ai/dsh` 0.3.0-rc.1 / rc.2
+  的 `engines.node` 均为 `^24.22.3 || >=26.13.1`，v24.19.0 低于地板，系统内核模式与首次
+  自举安装因此报 `EBADENGINE`、实际版本与要求不符。两个安装常量现统一升到 **v24.24.0**。
+
+- **最低 Node 版本从 22.15.0 抬到 24.22.3，并改为三段（major.minor.patch）比较**。
+  旧门槛只按 major.minor 判断、且停在 zstd 引入的 22.15.0，已不再是内核的约束条件；
+  现在 `bootstrap.sh`、`start-shell.sh`、`kernel-runtime.js`、`runtime-doctor.js` 全部以
+  24.22.3 为地板，v24.19.0 / v24.22.2 判为不合格，v24.22.3 / v24.24.0 / v26.13.1 通过。
+  `package.json` 的 `engines.node` 同步改为 `^24.22.3 || >=26.13.1`。
+
+- **打包与 CI 的 Node 升到 24.24.0**。`package-linux.yml`、`package-atomgit.yml` 以及
+  两份 `ci.yml` 的 `setup-node` 统一为 24.24.0，与新的 engines 声明一致，避免打包时
+  `npm ci` 报 `EBADENGINE`；AtomGit 打包脚本的版本断言同步改为内核地板。
+
+- 同步更新 `README.md`、`tools/docs-check.mjs` 注释与 `src/main.js` 的运行时提示文案。
+
 ## [0.2.26] — 2026-12-14
 
 ### 变更

@@ -11,11 +11,13 @@
 /**
  * Minimum Node version the kernel runs on.
  *
- * The kernel reaches for `zlib.createZstdDecompress`, which does not exist before
- * 22.15.0 — on an older runtime it fails at an unrelated-looking place, long after
- * launch, so the check belongs up front where the error can name the real cause.
+ * @deepseek-ai/dsh 0.3.0-rc.2 declares `engines.node: ^24.22.3 || >=26.13.1`.
+ * The low branch is 24.22.3 — below it npm emits EBADENGINE and the kernel may
+ * touch APIs that build was never tested against. `zlib.createZstdDecompress`
+ * (22.15+) is no longer the binding constraint, so the check moves up front to
+ * name the real cause instead of failing later at an unrelated-looking place.
  */
-export const MIN_NODE_VERSION = Object.freeze({ major: 22, minor: 15, patch: 0 })
+export const MIN_NODE_VERSION = Object.freeze({ major: 24, minor: 22, patch: 3 })
 
 /**
  * Directories a macOS GUI app does not inherit when launched from Finder or the
@@ -53,7 +55,7 @@ export function withMacGuiPath(pathValue, platform) {
 /**
  * Parses a `process.version` string into comparable numbers.
  *
- * @param {string} version - e.g. `v22.15.0`
+ * @param {string} version - e.g. `v24.24.0`
  * @returns {{major: number, minor: number, patch: number} | null}
  */
 export function parseNodeVersion(version) {
@@ -69,7 +71,7 @@ export function parseNodeVersion(version) {
 /**
  * Whether `version` is new enough to run the kernel.
  *
- * @param {string} version - e.g. `v22.15.0`
+ * @param {string} version - e.g. `v24.24.0`
  * @returns {boolean}
  */
 export function isSupportedNodeVersion(version) {

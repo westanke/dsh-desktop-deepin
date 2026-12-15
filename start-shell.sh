@@ -41,7 +41,8 @@ info() { printf '  · %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # 依赖的最低版本，与 tools/bootstrap.sh 保持一致
-NODE_MIN_MAJOR=22; NODE_MIN_MINOR=15
+# 内核要求 node ^24.22.3 || >=26.13.1；低分支门槛即 24.22.3。
+NODE_MIN_MAJOR=24; NODE_MIN_MINOR=22; NODE_MIN_PATCH=3
 ELECTRON_MIN_MAJOR=33
 # 本壳按这一版 Electron 验证过（与 tools/bootstrap.sh 的 ELECTRON_WANT 一致）。
 # MIN_MAJOR 是对外承诺的「能跑的最低版本」，两者不是一回事：只有 MIN_MAJOR
@@ -330,7 +331,7 @@ verify() {
   fi
   if [ -n "$NODE_BIN" ]; then
     local v; v="$("$NODE_BIN" --version 2>/dev/null | head -1)"
-    version_ge "$v" "v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}" || { NODE_BIN=""; }
+    version_ge3 "$v" "v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH}" || { NODE_BIN=""; }
   fi
   # dsh 不锁版本：能跑就行
 }

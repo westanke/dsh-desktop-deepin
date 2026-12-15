@@ -230,7 +230,7 @@ bash /opt/deepseek-harness-desktop/tools/bootstrap.sh install
 > 为什么优先国内源：上游 `nodejs.org`、GitHub Releases 与 `registry.npmjs.org` 在大陆
 > 网络下经常超时或极慢，而上述镜像是同步的完整副本。脚本会在主源失败时自动切备用源。
 
-**想避开首次下载？** 如果你的机器上已经有 Electron ≥ 33、Node ≥ 22.15 和任意可用的
+**想避开首次下载？** 如果你的机器上已经有 Electron ≥ 33、Node ≥ 24.22.3 和任意可用的
 `dsh`，`bootstrap.sh check` 会全部识别为已就绪，**不会有任何下载**。检测顺序是
 `config.json` 指定路径 → `PATH` → 常见安装位置，命中即复用。
 
@@ -562,7 +562,7 @@ Gitee 授权）另有固定规则，不受此设置影响：桌面壳绝不把�
 | 组件 | 最低版本 | 说明 |
 |---|---|---|
 | Electron | ≥ 33 | 壳的运行环境。没有会下载约 180 MB |
-| Node | ≥ 22.15 | 内核用了 `zlib.createZstdDecompress`，更早的版本起不来 |
+| Node | ≥ 24.22.3 | 内核（dsh 0.3.0-rc.2）要求 `^24.22.3 \|\| >=26.13.1`，低分支门槛 24.22.3 |
 | dsh 内核 | 任意可运行版本 | 不锁版本，用你已装的 |
 
 **内核版本口径（2026-10-20 补）**：本壳对内核**不设上限、也不设下限**——`start-shell.sh` 探测到
@@ -574,10 +574,12 @@ npm `latest`，发现已安装内核更旧时发一次托盘通知；离线或 r
 | bundled（deb 安装目录自带） | **`0.3.0-rc.1`**（`upstream.lock.json` 唯一真相源，sha512 校验） | 已验证；升级需显式改锁 |
 | system（用本机已装的 `dsh`） | **任意**，含 `0.2.1-rc.2` | 已做静态接口核对，待真机回归 |
 
-**0.3.0-rc.1 的运行时要求**：该内核的 `engines.node` 是 `^24.22.3 || >=26.13.1`，高于本壳自身
-的 Node 下限 22.15.0。因此 `upstream.lock.json` 的私有 Node Runtime 同步升到 **v24.24.0**
-（bundled 模式用这个）；系统内核模式下若本机 Node 低于 24.22.3，npm 会告警 `EBADENGINE`，
-虽然通常仍能启动，但已不在上游测试过的组合内，建议把本机 Node 一并升级。
+**内核的运行时要求**：`@deepseek-ai/dsh` 0.3.0-rc.1 / rc.2 的 `engines.node` 都是
+`^24.22.3 || >=26.13.1`，低分支门槛 24.22.3。因此本壳的 Node 下限已抬到 **24.22.3**
+（三段比较），`upstream.lock.json` 的私有 Node Runtime 与安装常量 `NODE_WANT` /
+`DEFAULT_NODE_VERSION` 都锁在 **v24.24.0**（bundled 与首次安装都用这一版）；系统内核模式下
+若本机 Node 低于 24.22.3，npm 会告警 `EBADENGINE`，虽然通常仍能启动，但已不在上游测试过的
+组合内，建议把本机 Node 一并升级。
 
 对 DSH `0.2.1-rc.2` 的核对结论：壳不依赖任何 `@deepseek-ai/*` npm 包（壳的 `package.json` 无
 `@deepseek-ai` 依赖，内核版本与壳的依赖树完全脱钩），CLI 面（`--profile web` / `--patch` /
@@ -588,7 +590,7 @@ npm `latest`，发现已安装内核更旧时发一次托盘通知；离线或 r
 `dsh-experimental-schedule-bundle`）——**旧 profile 的 `bundles` 清单若列了它们会 import 失败**。
 完整清单见本仓 `docs/DSH-0.2.1-ADAPTATION.md`。
 
-**开发**：Node.js ≥ 22.15.0。
+**开发**：Node.js ≥ 24.22.3。
 
 **系统内核模式**（当前默认）：需要本机已装 `dsh`，`launcher.systemDsh` 指向它。
 此模式下不下载 bundled 内核，内核版本就是你装的那个。

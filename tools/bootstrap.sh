@@ -42,11 +42,16 @@ ELECTRON_MIRRORS=(
 )
 NPM_REGISTRY="https://registry.npmmirror.com"
 
-# 版本要求：内核用到 zlib.createZstdDecompress，Node 22.15 起才有；
+# 版本要求：内核（@deepseek-ai/dsh 0.3.0-rc.2）要求 node
+# ^24.22.3 || >=26.13.1，低于 24.22.3 会 EBADENGINE 并可能用上未测试的 API。
+# NODE_WANT 取满足该要求的低分支稳定版，与 upstream.lock.json 的私有 Node
+# Runtime 版本保持一致（bundled 模式也用这一版）；内核底层用到的
+# zlib.createZstdDecompress 早在 22.15 就有，但那已不是本壳的门槛。
 # Electron 下限是本壳开发验证过的版本，更高版本同样接受。
-NODE_WANT="v24.19.0"
-NODE_MIN_MAJOR=22
-NODE_MIN_MINOR=15
+NODE_WANT="v24.24.0"
+NODE_MIN_MAJOR=24
+NODE_MIN_MINOR=22
+NODE_MIN_PATCH=3
 # ELECTRON_WANT 是「本壳默认要装的那一版」；ELECTRON_MIN_MAJOR 是「能跑的最低
 # 主版本」（对外承诺：装 33 也能跑，别把用户挡在门外）。两者不是一回事：
 #   - 低于 MIN_MAJOR → 不可用，必须换；
@@ -379,14 +384,14 @@ report() {
   say "运行时检测："
   if [ -n "$NODE_BIN" ]; then
     local v; v="$("$NODE_BIN" --version 2>/dev/null || echo '?')"
-    if version_ge "$v" "v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}"; then
+    if version_ge3 "$v" "v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH}"; then
       ok "Node      $v   $NODE_BIN"
     else
-      bad "Node      $v   $NODE_BIN  (需要 ≥ v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR})"
+      bad "Node      $v   $NODE_BIN  (需要 ≥ v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH})"
       NODE_BIN=""
     fi
   else
-    bad "Node      未找到  (需要 ≥ v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR})"
+    bad "Node      未找到  (需要 ≥ v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH})"
   fi
 
   if [ -n "$ELECTRON_BIN" ]; then

@@ -1,7 +1,7 @@
 {
   "name": "deepseek-harness-deepin",
   "productName": "DeepSeek Harness Desktop",
-  "version": "0.2.26",
+  "version": "0.2.27",
   "description": "Deepin/UOS desktop shell for the DeepSeek Harness (dsh) agent runtime — community-maintained Linux build of the official desktop shell.",
   "license": "MIT",
   "type": "module",
@@ -19,7 +19,7 @@
     "url": "https://github.com/westanke"
   },
   "engines": {
-    "node": ">=22.15.0"
+    "node": "^24.22.3 || >=26.13.1"
   },
   "scripts": {
     "start": "electron .",

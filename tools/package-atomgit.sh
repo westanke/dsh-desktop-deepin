@@ -37,8 +37,9 @@ esac
 command -v dpkg-deb >/dev/null 2>&1 || { echo "缺少 dpkg-deb（dpkg 工具）" >&2; exit 1; }
 
 NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
-if [ "$NODE_MAJOR" -lt 22 ]; then
-  echo "Node $(node -v) 低于项目要求的 22" >&2
+NODE_MINOR="$(node -v | sed 's/^v//' | cut -d. -f2)"
+if [ "$NODE_MAJOR" -lt 24 ] || { [ "$NODE_MAJOR" -eq 24 ] && [ "$NODE_MINOR" -lt 22 ]; }; then
+  echo "Node $(node -v) 低于内核地板 24.22.3" >&2
   exit 1
 fi
 
