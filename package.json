@@ -1,46 +1,16 @@
 {
-  "name": "deepseek-harness-deepin",
-  "productName": "DeepSeek Harness Desktop",
-  "version": "0.2.27",
-  "description": "Deepin/UOS desktop shell for the DeepSeek Harness (dsh) agent runtime — community-maintained Linux build of the official desktop shell.",
-  "license": "MIT",
+  "name": "dsh-deepin-shell",
+  "version": "1.0.0",
+  "private": true,
+  "description": "面向 Deepin / UOS 的 Electron 桌面壳（从零重写，不沿用旧 dsh-desktop-deepin 代码）",
   "type": "module",
   "main": "src/main.js",
-  "homepage": "https://github.com/westanke/dsh-desktop-deepin",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/westanke/dsh-desktop-deepin.git"
-  },
-  "bugs": {
-    "url": "https://github.com/westanke/dsh-desktop-deepin/issues"
-  },
-  "author": {
-    "name": "westanke",
-    "url": "https://github.com/westanke"
+  "scripts": {
+    "start": "node tools/launch.js",
+    "test": "node --test tests/*.test.js",
+    "build:deb": "bash tools/build-deb.sh"
   },
   "engines": {
-    "node": "^24.22.3 || >=26.13.1"
-  },
-  "scripts": {
-    "start": "electron .",
-    "test": "node --test \"src/**/*.test.js\"",
-    "test:e2e": "node --test \"tests/**/*.test.js\"",
-    "test:all": "npm run test && npm run test:e2e",
-    "typecheck": "tsc --noEmit",
-    "kernel:install": "node tools/install-kernel.js && node tools/install-node.js && node tools/prune-kernel.js",
-    "scan:leaks": "node tools/scan-leaks.js",
-    "check:runtime-paths": "bash tools/check-runtime-paths.sh",
-    "docs:check": "node tools/docs-check.mjs",
-    "prepack:app": "npm run test && npm run typecheck && npm run scan:leaks && npm run check:runtime-paths",
-    "dist": "npm run dist:linux",
-    "dist:linux": "npm run prepack:app && bash tools/build-deb.sh",
-    "dist:linux:deb": "npm run dist:linux",
-    "doctor": "node tools/doctor.js",
-    "doctor:install": "node tools/doctor.js --install"
-  },
-  "devDependencies": {
-    "@types/node": "^24.10.1",
-    "electron": "^45.3.0",
-    "typescript": "^5.9.3"
+    "node": ">=22.24.0"
   }
 }

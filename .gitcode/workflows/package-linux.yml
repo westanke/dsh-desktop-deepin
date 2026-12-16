@@ -1,0 +1,64 @@
+name: Package Linux AtomGit
+
+# AtomGit runner 在国内，产物直接发到 AtomGit Release，供自动更新降级源使用。
+# 与 GitHub 侧同一套口径：dpkg-deb 手工打包（不含运行时）、Node 跑单测、
+# amd64 + arm64 各一包、包内权限断言。
+#
+# AtomGit 语法约束（实测）：
+#   - name 只允许字母、数字、空格和 - _ , ; : . / ( )
+#   - runs-on 用三段式数组 [os, arch, flavor]
+#   - permissions 域是 project/pr/issue/note/repository
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    name: Build deb ${{ matrix.arch }}
+    runs-on: [ubuntu-latest, x64, small]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test
+        run: node --test tests/*.test.js
+
+      - name: Resolve version
+        id: ver
+        run: |
+          case "${ATOMGIT_REF_NAME:-${GITHUB_REF_NAME:-}}" in
+            v*) ver="${ATOMGIT_REF_NAME:-$GITHUB_REF_NAME}"; ver="${ver#v}" ;;
+            *)  ver="$(node -p "require('./package.json').version")" ;;
+          esac
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "Using version: ${ver}"
+
+      - name: Package deb
+        run: bash tools/build-deb.sh ${{ matrix.arch }} ${{ steps.ver.outputs.version }}
+
+      - name: Assert deb permissions
+        run: |
+          set -euo pipefail
+          DEB=$(ls release/*.deb)
+          BAD=$(dpkg-deb -c "$DEB" | awk '
+            $6 !~ /^\.$|\.\/DEBIAN\// && $1 ~ /^-/ &&
+            substr($1, 8, 3) != "r--" && substr($1, 8, 3) != "r-x" {print $1, $6}')
+          if [ -n "$BAD" ]; then echo "FAIL unreadable files: $BAD"; exit 1; fi
+          echo "OK all files readable by others"
+
+      - name: Collect artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb-${{ matrix.arch }}
+          path: release/*.deb

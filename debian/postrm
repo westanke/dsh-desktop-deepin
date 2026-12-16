@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# 卸载后调用。铁律：
+#   1. upgrade / failed-upgrade 一律不动用户运行时与软链（升级会调 postrm，
+#      此时删除等于把刚装好的运行时清掉）；
+#   2. remove/purge 时只清「本壳下载的运行时 + 本壳建的软链」，且软链要
+#      校验目标仍指向本壳 runtime，绝不误删用户自己的同名命令；
+#   3. 不 set -e，恒 exit 0——卸载不能因为清理失败而卡住 dpkg 事务。
+set -uo pipefail
+
+# 升级路径一律不删任何东西：启动器软链、运行时、~/.local/bin 软链全部保留。
+# 这条早退必须在所有 rm 之前——否则 dpkg 升级时 postrm 会删掉刚装好的启动器。
+case "${1:-}" in
+  remove|purge) : ;;
+  *) exit 0 ;;   # upgrade / failed-upgrade 等：静默通过
+esac
+
+# ── 以下仅在真正卸载（remove/purge）时执行 ──────────────────────────────
+LINK="/usr/bin/dsh-deepin-shell"
+if [ -L "$LINK" ]; then
+  target="$(readlink "$LINK" 2>/dev/null || true)"
+  case "$target" in
+    /opt/dsh-deepin-shell/*) rm -f "$LINK" 2>/dev/null || true ;;
+    *) : ;;
+  esac
+fi
+
+# postrm 以 root 运行，$HOME 往往是 /root。找出真实安装用户，只清理其家目录。
+USER_NAME="${SUDO_USER:-}"
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "root" ]; then
+  if command -v loginctl >/dev/null 2>&1; then
+    USER_NAME="$(timeout 10 loginctl list-users --no-legend 2>/dev/null \
+      | awk '{print $2}' | grep -v '^root$' | head -1 || true)"
+  fi
+fi
+if [ -z "$USER_NAME" ]; then
+  for candidate in /home/*; do
+    [ -d "$candidate" ] || continue
+    name="${candidate##*/}"
+    if id "$name" >/dev/null 2>&1; then USER_NAME="$name"; break; fi
+  done
+fi
+[ -n "$USER_NAME" ] && [ "$USER_NAME" != "root" ] && id "$USER_NAME" >/dev/null 2>&1 || exit 0
+USER_HOME="$(getent passwd "$USER_NAME" 2>/dev/null | cut -d: -f6 || true)"
+[ -n "$USER_HOME" ] || USER_HOME="/home/$USER_NAME"
+
+RUNTIME_DIR="$USER_HOME/.dsh-desktop/runtime"
+MANIFEST="$USER_HOME/.dsh-desktop/.local-bin-links"
+LOCAL_BIN="$USER_HOME/.local/bin"
+
+# 按 manifest 删软链：只删仍是软链、且目标指向本壳 runtime 的条目。
+if [ -f "$MANIFEST" ]; then
+  while IFS=$'\t' read -r name target; do
+    [ -n "$name" ] || continue
+    link="$LOCAL_BIN/$name"
+    if [ -L "$link" ]; then
+      current="$(readlink "$link" 2>/dev/null || true)"
+      case "$current" in
+        "$RUNTIME_DIR"/*) rm -f "$link" 2>/dev/null || true ;;
+        *) : ;;   # 用户后来改指向别处，保留
+      esac
+    fi
+  done <"$MANIFEST"
+  rm -f "$MANIFEST" 2>/dev/null || true
+fi
+
+# 清理本壳下载的运行时（node/electron/npm-global 及安装日志都在这一目录）。
+# 仅限 runtime 子目录，绝不碰 ~/.dsh（会话/凭据）与用户覆盖配置。
+if [ -d "$RUNTIME_DIR" ]; then
+  rm -rf "$RUNTIME_DIR" 2>/dev/null || true
+fi
+rm -f "$USER_HOME/.dsh-desktop/.bootstrap-ok" 2>/dev/null || true
+
+printf '\n'
+printf 'dsh-deepin-shell 已卸载；本壳下载的运行时与软链已清理。\n'
+printf '会话、插件配置与凭据仍保留在 ~/.dsh-desktop 与 ~/.dsh（未删除）。\n'
+printf '\n'
+exit 0

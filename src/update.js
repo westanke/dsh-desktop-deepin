@@ -1,189 +1,236 @@
 /**
- * Manual and scheduled update checks for the packaged shell.
+ * 自动更新：查询三平台 Release、版本比较、下载 deb、组装安装提示。
  *
- * The installer is a Debian package, not an electron-updater archive, so the
- * update is: ask the GitHub/Gitee release feed, download the `.deb`, then hand
- * it to the desktop's package installer. Startup uses the same feed directly
- * (`startup-update.js`) and only shows a panel instead of a modal dialog.
+ * 本壳以 deb 形式发布（包名 dsh-deepin-shell，兼容旧 deepseek-harness-desktop），
+ * Linux 上最稳的升级方式是下载新 deb 后 `sudo apt install ./新.deb`。所以这里
+ * 的「自动更新」= 检查 + 下载 + 提示安装，不做 electron-updater 那种原地覆盖
+ * （自举 deb 形态下 electron-updater 不可靠）。
  *
+ * 设计原则：
+ *  - 核心逻辑全是纯函数，网络与文件系统通过参数注入，便于单测；
+ *  - 更新源按 GitHub → Gitee → AtomGit 顺序降级，任一返回可用版本即可；
+    - 只在用户主动点「检查更新」时联网，不做后台轮询；
+ *  - 公开 Release API 即可查询，不需要 token（私有仓库才需要，本壳是公开的）。
  * @module update
  */
 
-import { app, dialog, shell } from 'electron'
-import { getConfig, isInstalledLaunch } from './config.js'
-import { discoverAppUpdate } from './app-update-feed.js'
-import { downloadAppUpdate, launchDebInstaller } from './app-update-download.js'
-import { classifyUpdateFailure, updateFailureDetail, updateFailureSummary } from './update-failure.js'
-import { downloadState, updateState, updateStateChanged } from './update-state.js'
-import { join } from 'node:path'
-
 /**
- * Where the current update state is published.
+ * 把版本串规范化成可比较的数字数组。
+ * 接受 "v1.0.0" / "1.0.0" / "v1.0.0-rc.1"；预发布后缀只取主版本号比较，
+ * 避免 rc 与正式版误判（1.0.0-rc.1 视为 1.0.0）。
  *
- * @type {(state: import('./update-state.js').UpdateState) => void}
+ * @param {string} input
+ * @returns {number[]}
  */
-let publish = () => {}
+export function parseVersion(input) {
+  const raw = String(input ?? '').trim().replace(/^v/i, '')
+  const core = coreVersion(raw)
+  return core.split('.').map((part) => {
+    const n = Number.parseInt(part, 10)
+    return Number.isFinite(n) ? n : 0
+  })
+}
 
-/**
- * The state last published, so an unchanged tick is not re-sent.
- *
- * @type {import('./update-state.js').UpdateState | undefined}
- */
-let lastPublished = undefined
-
-/**
- * Points the updater's state at whatever renders it.
- *
- * @param {(state: import('./update-state.js').UpdateState) => void} sink - receives every change
- * @returns {void}
- */
-export function setUpdateStateSink(sink) {
-  publish = typeof sink === 'function' ? sink : () => {}
+function coreVersion(raw) {
+  const m = /^(\d+(?:\.\d+)*)/.exec(raw)
+  return m ? m[1] : '0.0.0'
 }
 
 /**
- * @param {import('./update-state.js').UpdateState} state
- * @returns {void}
- */
-function emit(state) {
-  if (!updateStateChanged(lastPublished, state)) return
-  lastPublished = state
-  publish(state)
-}
-
-/**
- * @param {Record<string, any>} updates
- * @returns {{ provider: string; githubOwner: string; githubRepo: string; giteeOwner: string; giteeRepo: string }}
- */
-function repositoryOptions(updates) {
-  return {
-    provider: typeof updates.provider === 'string' ? updates.provider : 'auto',
-    githubOwner: typeof updates.owner === 'string' ? updates.owner : '',
-    githubRepo: typeof updates.repo === 'string' ? updates.repo : '',
-    giteeOwner: typeof updates.giteeOwner === 'string' ? updates.giteeOwner : '',
-    giteeRepo: typeof updates.giteeRepo === 'string' ? updates.giteeRepo : '',
-  }
-}
-
-/**
- * Checks for a newer release. With `interactive: false` it only publishes the
- * tray state and never opens a dialog; the scheduled check uses that form.
+ * 比较两个版本串：a 新返回 1，相同 0，a 旧返回 -1。
+ * 按段对齐，缺段按 0 计（1.0 == 1.0.0）。
  *
- * @param {{ interactive?: boolean }} [options]
- * @returns {Promise<void>}
+ * @param {string} a
+ * @param {string} b
+ * @returns {-1|0|1}
  */
-export async function checkForUpdatesAndNotify(options = {}) {
-  const interactive = options.interactive !== false
-  if (!isInstalledLaunch()) {
-    if (interactive) {
-      await dialog.showMessageBox({
-        type: 'info',
-        title: 'Check for updates',
-        message: 'Updates are only checked in a packaged build.',
-      })
-    }
-    return
+export function compareVersions(a, b) {
+  const va = parseVersion(a)
+  const vb = parseVersion(b)
+  const len = Math.max(va.length, vb.length)
+  for (let i = 0; i < len; i += 1) {
+    const x = va[i] ?? 0
+    const y = vb[i] ?? 0
+    if (x > y) return 1
+    if (x < y) return -1
   }
+  return 0
+}
 
-  const updates = getConfig().updates ?? {}
-  if (updates.enabled !== true) {
-    if (interactive) {
-      await dialog.showMessageBox({
-        type: 'info',
-        title: '检查更新',
-        message: `当前版本 v${app.getVersion()}。\n\n自动更新已在配置中关闭。`,
-        buttons: ['好的'],
-      })
-    }
-    return
-  }
+/**
+ * latest 是否比 current 新。
+ * @param {string} latest
+ * @param {string} current
+ * @returns {boolean}
+ */
+export function isNewer(latest, current) {
+  return compareVersions(latest, current) > 0
+}
 
-  emit(updateState({ phase: 'checking' }))
-  /** @type {'check' | 'download' | 'install'} */
-  let operation = 'check'
-  try {
-    const discovery = await discoverAppUpdate({
-      ...repositoryOptions(updates),
-      currentVersion: app.getVersion(),
-      arch: process.arch,
-      timeoutMs: 8_000,
-    })
-    const candidate = discovery.candidate
-    if (candidate === null) {
-      emit(updateState({ phase: 'idle' }))
-      if (interactive) {
-        const latest = discovery.release
-        await dialog.showMessageBox({
-          type: 'info',
-          title: '已是最新版本',
-          message: `当前运行 v${app.getVersion()}。`,
-          detail: latest !== null && latest.version !== app.getVersion()
-            ? `最新发布为 v${latest.version}，但没有适用于 ${process.arch} 的安装包。`
-            : '',
-          buttons: ['好的'],
-          noLink: true,
-        })
+/** 平台更新源定义（API 模板 + 资产 URL 字段）。 */
+export const PROVIDERS = Object.freeze({
+  github: {
+    label: 'GitHub',
+    latestUrl: (owner, repo) => `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+    assetUrlKey: 'browser_download_url',
+    tagKey: 'tag_name',
+  },
+  gitee: {
+    label: 'Gitee',
+    latestUrl: (owner, repo) => `https://gitee.com/api/v5/repos/${owner}/${repo}/releases/latest`,
+    assetUrlKey: 'browser_download_url',
+    tagKey: 'tag_name',
+  },
+  atomgit: {
+    label: 'AtomGit',
+    latestUrl: (owner, repo) => `https://api.atomgit.com/api/v5/repos/${owner}/${repo}/releases/latest`,
+    assetUrlKey: 'browser_download_url',
+    tagKey: 'tag_name',
+  },
+})
+
+/**
+ * 从 Release 资产里挑出匹配架构的 deb。
+ * 优先精确匹配 `<包名>-<版本>-<arch>.deb`；找不到再退化到任何 `.deb`。
+ *
+ * @param {Array<{name?: string, browser_download_url?: string}>} assets
+ * @param {string} arch - process.arch，如 'x64' / 'arm64'
+ * @returns {{name: string, url: string}|null}
+ */
+export function selectDebAsset(assets, arch = 'x64') {
+  const list = Array.isArray(assets) ? assets : []
+  const debArch = arch === 'arm64' ? 'arm64' : 'amd64'
+  const withUrl = list
+    .filter((a) => typeof a?.browser_download_url === 'string')
+    .map((a) => ({ name: String(a.name ?? ''), url: a.browser_download_url }))
+
+  const archMatch = withUrl.find((a) => a.name.endsWith('.deb') && a.name.includes(`-${debArch}.deb`))
+  if (archMatch) return archMatch
+  const anyDeb = withUrl.find((a) => a.name.endsWith('.deb'))
+  return anyDeb ?? null
+}
+
+/**
+ * 从某个平台的 Release 响应里提取「版本 + deb 资产」。
+ *
+ * @param {unknown} release
+ * @param {object} provider - PROVIDERS 里的一项
+ * @param {string} arch
+ * @returns {{version: string, asset: {name: string, url: string}}|null}
+ */
+export function parseRelease(release, provider, arch = 'x64') {
+  if (!release || typeof release !== 'object') return null
+  const tag = release[provider.tagKey]
+  if (typeof tag !== 'string' || tag.trim() === '') return null
+  const asset = selectDebAsset(release.assets, arch)
+  if (!asset) return null
+  return { version: tag.trim(), asset }
+}
+
+/**
+ * 按 provider 顺序依次查询，返回第一个「版本比 current 新且有 deb 资产」的结果。
+ *
+ * @param {object} options
+ * @param {string[]} options.providers - 平台顺序，如 ['github','gitee','atomgit']
+ * @param {string} options.owner
+ * @param {string} options.repo
+ * @param {string} options.current - 当前版本
+ * @param {string} options.arch
+ * @param {(url: string) => Promise<{ok: boolean, json: () => Promise<any>}>} options.fetchImpl
+ * @returns {Promise<{provider: string, version: string, asset: {name: string, url: string}}|null>}
+ */
+export async function checkForUpdate({ providers, owner, repo, current, arch = 'x64', fetchImpl = fetch }) {
+  for (const providerName of providers) {
+    const provider = PROVIDERS[providerName]
+    if (!provider) continue
+    const url = provider.latestUrl(owner, repo)
+    try {
+      const res = await fetchImpl(url)
+      if (!res?.ok) continue
+      const parsed = parseRelease(await res.json(), provider, arch)
+      if (parsed && isNewer(parsed.version, current)) {
+        return { provider: providerName, version: parsed.version, asset: parsed.asset }
       }
-      return
-    }
-
-    emit(updateState({ phase: 'available', version: candidate.version }))
-    if (!interactive) return
-
-    const notes = candidate.notes.length > 4_000
-      ? `${candidate.notes.slice(0, 4_000)}\n\n…（更新说明已截断）`
-      : candidate.notes
-    const answer = await dialog.showMessageBox({
-      type: 'info',
-      title: `发现新版本 v${candidate.version}`,
-      message: `当前 v${app.getVersion()}，可更新到 v${candidate.version}。`,
-      detail: notes || '本次发布未附带更新说明。',
-      buttons: ['下载并安装', '稍后'],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-    })
-    if (answer.response !== 0) {
-      emit(updateState({ phase: 'available', version: candidate.version }))
-      return
-    }
-
-    operation = 'download'
-    emit(downloadState(0, candidate.version))
-    const download = await downloadAppUpdate({
-      update: candidate,
-      destinationDir: join(app.getPath('userData'), 'updates'),
-      onProgress: (percent) => emit(downloadState(percent, candidate.version)),
-    })
-    emit(updateState({ phase: 'ready', version: candidate.version }))
-    operation = 'install'
-    emit(updateState({ phase: 'installing', version: candidate.version }))
-    await launchDebInstaller(download.path, {
-      openPath: (path) => shell.openPath(path),
-    })
-    emit(updateState({ phase: 'installing', version: candidate.version }))
-    await dialog.showMessageBox({
-      type: 'info',
-      title: '安装程序已打开',
-      message: `新版本 v${candidate.version} 的安装程序已启动。`,
-      detail: '完成安装后请重新启动应用。',
-      buttons: ['好的'],
-      noLink: true,
-    })
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    const failure = { operation, message }
-    emit(updateState({ phase: 'error', failure: classifyUpdateFailure(failure) }))
-    if (interactive) {
-      const detail = updateFailureDetail(message)
-      await dialog.showMessageBox({
-        type: 'warning',
-        title: '更新失败',
-        message: updateFailureSummary(failure),
-        detail: detail === '' ? '' : `技术细节：\n${detail}`,
-        buttons: ['好'],
-        noLink: true,
-      })
+    } catch {
+      // 单个平台失败不影响后续平台降级。
     }
   }
+  return null
 }
+
+/**
+ * 下载 deb 到本地目录。
+ *
+ * 用注入的 fetch/fs，避免核心逻辑绑死 Node/electron；返回落盘路径。
+ * 进度通过 onProgress(percent) 回调抛出，菜单/托盘可据此显示。
+ *
+ * @param {object} options
+ * @param {string} options.url
+ * @param {string} options.destDir - 目标目录（已存在或由调用方创建）
+ * @param {string} options.fileName - 落盘文件名
+ * @param {(url: string) => Promise<{ok: boolean, body?: any, arrayBuffer?: () => Promise<ArrayBuffer>}>} options.fetchImpl
+ * @param {{ writeFileSync: (p: string, d: Uint8Array) => void }} options.fsImpl
+ * @param {(percent: number) => void} [options.onProgress]
+ * @returns {Promise<{path: string, bytes: number}>}
+ */
+export async function downloadDeb({ url, destDir, fileName, fetchImpl = fetch, fsImpl, onProgress = () => {} }) {
+  const res = await fetchImpl(url)
+  if (!res?.ok) throw new Error(`下载失败：HTTP ${res?.status ?? '?'}`)
+  const { join } = await import('node:path')
+  const path = join(destDir, fileName)
+  // 优先流式读取 body（Node fetch 的 ReadableStream），否则退化到 arrayBuffer。
+  const chunks = []
+  let received = 0
+  const total = Number(res.headers?.get?.('content-length') ?? 0)
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+      received += value.length
+      if (total > 0) onProgress(Math.min(100, Math.round((received / total) * 100)))
+    }
+  } else if (typeof res.arrayBuffer === 'function') {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    chunks.push(buf)
+    received = buf.length
+  } else {
+    throw new Error('下载响应没有可读取的内容')
+  }
+  const merged = new Uint8Array(received)
+  let offset = 0
+  for (const c of chunks) { merged.set(c, offset); offset += c.length }
+  fsImpl.writeFileSync(path, merged)
+  onProgress(100)
+  return { path, bytes: received }
+}
+
+/**
+ * 组装给用户的升级提示（下载完成后显示）。
+ *
+ * @param {object} info
+ * @param {string} info.version - 目标版本
+ * @param {string} info.debPath - 已下载 deb 的绝对路径
+ * @param {string} [info.provider] - 来源平台
+ * @returns {string}
+ */
+export function buildInstallMessage({ version, debPath, provider }) {
+  const from = provider ? `\n\n更新源：${provider}` : ''
+  return `已下载新版 v${version}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install ./${debPath}${from}\n\n` +
+    '升级会保留你的会话、配置与凭据；旧的 deepseek-harness-desktop 包会被自动替换。'
+}
+
+/**
+ * 更新配置里的默认更新源（供 config.json 的 updates 段参考）。
+ * 说明：仓库地址保持不变，仍指向 dsh-desktop-deepin；新壳代码覆盖该仓库后，
+ * 它发布的 Release 就是本壳的更新源。
+ */
+export const DEFAULT_UPDATE_CONFIG = Object.freeze({
+  enabled: true,
+  providers: ['github', 'gitee', 'atomgit'],
+  owner: 'westanke',
+  repo: 'dsh-desktop-deepin',
+  autoDownload: true,
+  downloadDir: '~/.dsh-desktop/updates',
+})

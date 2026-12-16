@@ -1,26 +1,17 @@
 name: Package Linux
 
-# 打包 deb（方案 A：只装壳代码，约 100KB）。
-# Electron / Node / dsh 运行时由最终用户首次启动时按需下载（国内镜像优先），
-# 见 tools/bootstrap.sh。因此这里用 dpkg-deb 手工打包，不走 electron-builder。
-# 同一个源码分别打 amd64 与 arm64 两种架构（运行时按 uname -m 自举下载对应包）。
-#
-# 打 v* tag 时：
-#   1. 用 tag 名作为版本号打包（保证 deb 文件名与 tag 一致）
-#   2. 挂到 GitHub Release
-#
-# 注意：GitHub 不再负责同步 Gitee。deb 的主打包平台已迁到 AtomGit
-# （.gitcode/workflows/package-linux.yml），由它发布 AtomGit Release 并同步
-# Gitee Release——国内 runner 访问 gitee.com 不必再走跨境重试。本工作流只把
-# 自己的产物发到 GitHub Release，供境外用户与备份之用。
+# 手工用 dpkg-deb 打包「只含壳代码」的 deb（约 180KB）。
+# Electron / Node / dsh 运行时由用户首次启动时按需下载（见 tools/bootstrap.sh），
+# 因此这里不需要 npm ci，只需 Node 跑单测。
+# 打 v* tag 时：用 tag 名作版本号，amd64 + arm64 各打一包，挂到 GitHub Release。
+# 自动更新从本仓库 Release 取版本与 deb（见 src/update.js / config.json 的 updates）。
 
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
+    branches: [main]
+  workflow_dispatch: {}
 
-# 需要 contents: write 才能创建 release 并上传 deb（默认 GITHUB_TOKEN 是只读的，
-# 会导致 "Resource not accessible by integration" 403）。
 permissions:
   contents: write
 
@@ -36,19 +27,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.24.0'
-
-      - name: Install shell dependencies
-        run: npm ci
+          node-version: 22
 
       - name: Test
-        run: npm test
-
-      # 不下载内核 / Node / Electron：三者都在首次启动时按需获取（见 README）。
+        run: node --test tests/*.test.js
 
       - name: Resolve version from tag
         id: ver
-        # 打 tag 时用 tag 名（去掉 v 前缀）；手动触发时回退到 package.json。
         run: |
           case "${GITHUB_REF_NAME}" in
             v*) ver="${GITHUB_REF_NAME#v}" ;;
@@ -57,45 +42,27 @@ jobs:
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
           echo "Using version: ${ver}"
 
-      - name: Package deb (${{ matrix.arch }}，壳代码约 100KB)
-        # 方案 A：deb 只装壳代码，Electron/Node/dsh 首次启动按需下载。
-        # 用 dpkg-deb 手工打包，不再用 electron-builder（它会把 Electron 打进包）。
-        # 第二个参数显式传版本号，保证包名与 tag 一致。
+      - name: Package deb (${{ matrix.arch }})
         run: bash tools/build-deb.sh ${{ matrix.arch }} ${{ steps.ver.outputs.version }}
 
-      - name: Assert deb permissions (EACCES regression guard)
-        # d81cb11 修过的坑：构建机上的限制性 mode（如 0600）若溜进包里，dpkg-deb
-        # --root-owner-group 只改属主不动 mode，装到 /opt 后普通用户读不到壳代码，
-        # Electron 直接被 permission denied 打崩。这里逐文件断言包内权限，从源头堵死。
+      - name: Assert deb permissions (EACCES guard)
         run: |
           set -euo pipefail
           DEB=$(ls release/*.deb)
-          echo "检查 $DEB 包内文件权限…"
-          # 口径：DEBIAN/ 控制区之外的普通文件，「其他用户」三位（mode 第 8-10
-          # 位）必须是 r-- 或 r-x（至少有读位），否则视为 EACCES 隐患。
-          # 用 substr 而非正则：实测 gawk 对 `-(r--|r-x)$` 这类分组写法不可靠。
           BAD=$(dpkg-deb -c "$DEB" | awk '
             $6 !~ /^\.$|\.\/DEBIAN\// && $1 ~ /^-/ &&
             substr($1, 8, 3) != "r--" && substr($1, 8, 3) != "r-x" {print $1, $6}')
-          if [ -n "$BAD" ]; then
-            echo "✖ 发现其他用户不可读的文件（会导致装到 /opt 后 EACCES）："
-            echo "$BAD"
-            exit 1
-          fi
-          echo "✅ 包内全部文件对其他用户可读"
+          if [ -n "$BAD" ]; then echo "✖ 其他用户不可读：$BAD"; exit 1; fi
+          echo "✅ 包内全部文件其他用户可读"
 
       - name: Collect artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: linux-artifacts-${{ matrix.arch }}
-          path: |
-            release/*.deb
+          name: linux-deb-${{ matrix.arch }}
+          path: release/*.deb
 
       - name: Attach to GitHub release
-        # 仅在打 tag 时挂到 release 上；手动触发只留 artifact。
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            release/*.deb
-
+          files: release/*.deb

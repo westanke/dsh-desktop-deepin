@@ -1,0 +1,143 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  parseVersion,
+  compareVersions,
+  isNewer,
+  PROVIDERS,
+  selectDebAsset,
+  parseRelease,
+  checkForUpdate,
+  downloadDeb,
+  buildInstallMessage,
+  DEFAULT_UPDATE_CONFIG,
+} from '../src/update.js'
+
+// ── 版本解析与比较 ────────────────────────────────────────────────────
+test('parseVersion 处理 v 前缀、预发布后缀、缺段', () => {
+  assert.deepEqual(parseVersion('v1.0.0'), [1, 0, 0])
+  assert.deepEqual(parseVersion('1.2'), [1, 2])
+  assert.deepEqual(parseVersion('v2.5.19'), [2, 5, 19])
+  assert.deepEqual(parseVersion('v1.0.0-rc.1'), [1, 0, 0])
+})
+
+test('compareVersions 按段比较、缺段按 0', () => {
+  assert.equal(compareVersions('v1.0.1', 'v1.0.0'), 1)
+  assert.equal(compareVersions('v1.0.0', 'v1.0.0'), 0)
+  assert.equal(compareVersions('v0.2.28', 'v1.0.0'), -1)
+  assert.equal(compareVersions('1.0', '1.0.0'), 0)
+  assert.equal(compareVersions('v10.0.0', 'v2.0.0'), 1)
+})
+
+test('isNewer 判定新旧', () => {
+  assert.equal(isNewer('v1.0.0', 'v0.2.28'), true)
+  assert.equal(isNewer('v0.2.27', 'v1.0.0'), false)
+  assert.equal(isNewer('v1.0.0', 'v1.0.0'), false)
+})
+
+// ── 资产选择 ─────────────────────────────────────────────────────────
+test('selectDebAsset 优先匹配架构，退化到任意 deb', () => {
+  const assets = [
+    { name: 'foo-1.0.0-arm64.deb', browser_download_url: 'http://x/arm64.deb' },
+    { name: 'foo-1.0.0-amd64.deb', browser_download_url: 'http://x/amd64.deb' },
+    { name: 'source.tar.gz', browser_download_url: 'http://x/src' },
+  ]
+  assert.equal(selectDebAsset(assets, 'x64').name, 'foo-1.0.0-amd64.deb')
+  assert.equal(selectDebAsset(assets, 'arm64').name, 'foo-1.0.0-arm64.deb')
+  assert.equal(selectDebAsset([assets[2]], 'x64'), null)
+  // 只有 arm64 时，x64 退化到任意 deb
+  assert.equal(selectDebAsset([assets[0]], 'x64').name, 'foo-1.0.0-arm64.deb')
+})
+
+test('parseRelease 从 Release 响应提取版本 + 资产', () => {
+  const release = {
+    tag_name: 'v1.0.0',
+    assets: [{ name: 'dsh-deepin-shell-1.0.0-amd64.deb', browser_download_url: 'http://x/deb' }],
+  }
+  const parsed = parseRelease(release, PROVIDERS.github, 'x64')
+  assert.equal(parsed.version, 'v1.0.0')
+  assert.equal(parsed.asset.url, 'http://x/deb')
+  assert.equal(parseRelease({}, PROVIDERS.github), null)
+  assert.equal(parseRelease({ tag_name: 'v1.0.0', assets: [] }, PROVIDERS.github), null)
+})
+
+// ── 降级查询 ─────────────────────────────────────────────────────────
+function jsonRes(obj, ok = true) {
+  return { ok, json: async () => obj }
+}
+
+test('checkForUpdate 按序降级：GitHub 无新版时落到 Gitee', async () => {
+  const calls = []
+  const fetchImpl = async (url) => {
+    calls.push(url)
+    if (url.includes('api.github.com')) {
+      return jsonRes({ tag_name: 'v0.2.27', assets: [{ name: 'x-amd64.deb', browser_download_url: 'http://old' }] })
+    }
+    return jsonRes({ tag_name: 'v1.1.0', assets: [{ name: 'x-amd64.deb', browser_download_url: 'http://gitee/deb' }] })
+  }
+  const result = await checkForUpdate({
+    providers: ['github', 'gitee', 'atomgit'],
+    owner: 'westanke', repo: 'dsh-desktop-deepin', current: '1.0.0', arch: 'x64', fetchImpl,
+  })
+  assert.equal(result.provider, 'gitee')
+  assert.equal(result.version, 'v1.1.0')
+  assert.equal(result.asset.url, 'http://gitee/deb')
+  assert.equal(calls.length, 2)
+})
+
+test('checkForUpdate 跳过失败平台，全部无新版返回 null', async () => {
+  const fetchImpl = async (url) => {
+    if (url.includes('github')) throw new Error('网络错')
+    return jsonRes({ tag_name: 'v0.2.27', assets: [{ name: 'x-amd64.deb', browser_download_url: 'http://old' }] })
+  }
+  const result = await checkForUpdate({
+    providers: ['github', 'gitee'], owner: 'w', repo: 'r', current: '1.0.0', fetchImpl,
+  })
+  assert.equal(result, null)
+})
+
+// ── 下载 ─────────────────────────────────────────────────────────────
+test('downloadDeb 落盘字节、回报进度（流式）', async () => {
+  const body = 'abcde'
+  const written = {}
+  const fsImpl = { writeFileSync: (p, d) => { written.path = p; written.data = d } }
+  const fetchImpl = async () => ({
+    ok: true,
+    headers: { get: (k) => (k === 'content-length' ? String(body.length) : null) },
+    body: {
+      getReader() {
+        let sent = false
+        return {
+          read: async () => {
+            if (sent) return { done: true }
+            sent = true
+            return { done: false, value: new TextEncoder().encode(body) }
+          },
+        }
+      },
+    },
+  })
+  const progress = []
+  const result = await downloadDeb({
+    url: 'http://x/deb', destDir: '/tmp/updates', fileName: 'a.deb', fetchImpl, fsImpl,
+    onProgress: (p) => progress.push(p),
+  })
+  assert.equal(result.bytes, body.length)
+  assert.equal(result.path, '/tmp/updates/a.deb')
+  assert.equal(new TextDecoder().decode(written.data), body)
+  assert.ok(progress.includes(100))
+})
+
+// ── 提示文案与配置 ───────────────────────────────────────────────────
+test('buildInstallMessage 含版本、路径、apt 命令、兼容说明', () => {
+  const msg = buildInstallMessage({ version: 'v1.0.0', debPath: '/home/u/.dsh-desktop/updates/a.deb', provider: 'github' })
+  assert.ok(msg.includes('v1.0.0'))
+  assert.ok(msg.includes('sudo apt install'))
+  assert.ok(msg.includes('deepseek-harness-desktop'))
+})
+
+test('DEFAULT_UPDATE_CONFIG 覆盖三平台且指向旧仓库名', () => {
+  assert.deepEqual(DEFAULT_UPDATE_CONFIG.providers, ['github', 'gitee', 'atomgit'])
+  assert.equal(DEFAULT_UPDATE_CONFIG.repo, 'dsh-desktop-deepin')
+  assert.equal(DEFAULT_UPDATE_CONFIG.enabled, true)
+})

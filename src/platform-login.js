@@ -1,88 +1,56 @@
 /**
- * Decisions around the DeepSeek platform sign-in URL.
+ * DeepSeek 平台登录链接处理（纯函数，可单测）。
  *
- * The kernel's account plugin performs the PKCE flow itself: it asks the
- * kernel to create a sign-in attempt, receives an `authorizeUrl`, and — in the
- * desktop branch — relies on the desktop shell to put that URL in front of the
- * user's browser. The official shell learns the URL from its private Host
- * channel; this shell has no such channel, so the renderer reports the URL it
- * is already rendering (see `dom-observer.js`) and the main process opens it.
+ * 背景（Gitee issue #4 / release v0.2.24）：账号插件用 `'dshDesktop' in globalThis`
+ * 判断是否桌面壳。第三方壳若不注入该标记，插件按 Web 版处理，回调 origin 取
+ * `window.location.origin`（本壳是 `dsh-app://app`，非回环地址），内核 loginOrigin
+ * 在本地就拒绝，登录必定失败。注入标记后回调 origin 取 `__DSH_TRANSPORT__.streamBaseUrl`
+ * （本壳已是 http://127.0.0.1:<port>），鉴权链路才能走通。
  *
- * This module holds the two decisions that must not be duplicated between
- * those two sides: which URLs may be opened, and what the opened URL looks
- * like. Both are pure functions over strings so they can be tested without
- * Electron.
+ * 授权阶段：内核把 authorizeUrl 渲染成设置页里的 <a href>，需由壳打开系统浏览器。
+ * 本模块负责：① 复核链接确实是 DeepSeek 平台授权地址（防钓鱼）；② 补 theme 参数。
  *
  * @module platform-login
  */
 
-/**
- * The hosts the platform sign-in page is served from.
- *
- * Matched as a suffix so a future `login.deepseek.com` (or a regional
- * subdomain) keeps working without a code change, while `deepseek.com.evil`
- * does not: the comparison is on the parsed hostname and requires either the
- * bare domain or a dot followed by the domain.
- */
-const PLATFORM_HOST = 'deepseek.com'
+/** 平台授权链接允许的 origin。与内核 host 端 platformOrigin 默认值一致。 */
+export const PLATFORM_ORIGINS = Object.freeze([
+  'https://platform.deepseek.com',
+  'https://deepseek.com',
+])
+
+/** 授权路径必须包含的片段（内核固定用 /dsh/authorize）。 */
+export const AUTHORIZE_PATH = '/authorize'
 
 /**
- * Parses a URL, returning null instead of throwing.
- *
- * @param {unknown} value
- * @returns {URL | null}
+ * 复核一条链接是否是 DeepSeek 平台授权地址。
+ * 只放行白名单 origin + 路径含 /authorize，拒绝其它一切（含 dsh-app、javascript:、
+ * 仿冒域名），避免壳被页面诱导打开任意 URL。
+ * @param {string} raw
+ * @returns {URL | null} 合法时返回 URL 对象，否则 null
  */
-function parse(value) {
-  if (typeof value !== 'string') return null
+export function isPlatformLoginUrl(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return null
+  let url
   try {
-    return new URL(value)
+    url = new URL(raw)
   } catch {
     return null
   }
+  if (!PLATFORM_ORIGINS.includes(url.origin)) return null
+  if (!url.pathname.includes(AUTHORIZE_PATH)) return null
+  return url
 }
 
 /**
- * Whether `url` is a DeepSeek platform sign-in URL this shell may open.
- *
- * Deliberately narrow, because this URL is handed to `shell.openExternal`,
- * which asks the OS to launch whatever handles the scheme:
- *
- *   - HTTPS only. The platform is HTTPS-only, and allowing plain HTTP here
- *     would let a network attacker substitute the page the user signs in to.
- *   - No embedded credentials. `https://user:pass@platform.deepseek.com/…`
- *     is the classic way to make a link's visible host disagree with the host
- *     actually contacted.
- *   - DeepSeek-owned host only, so a compromised renderer cannot turn this
- *     bridge into "open any URL in the user's browser".
- *   - An authorize path, so ordinary marketing pages and account pages do not
- *     get opened by accident when they happen to be linked in the UI.
- *
- * @param {unknown} value
- * @returns {boolean}
+ * 给授权链接补 theme 参数（light / dark）。不丢已有参数。
+ * @param {string} raw - 已复核的授权链接
+ * @param {'light'|'dark'|'system'} scheme - system 时按 dark 处理（由调用方按系统主题决定）
  */
-export function isPlatformLoginUrl(value) {
-  const url = parse(value)
-  if (url === null) return false
-  if (url.protocol !== 'https:') return false
-  if (url.username !== '' || url.password !== '') return false
-  const host = url.hostname.toLowerCase()
-  if (host !== PLATFORM_HOST && !host.endsWith(`.${PLATFORM_HOST}`)) return false
-  return /(?:^|\/)authorize(?:\/|$)/.test(url.pathname)
-}
-
-/**
- * The URL to open, with the platform page's colour scheme selected.
- *
- * Mirrors the official shell's `platformLoginUrl`: the sign-in page follows
- * the desktop theme, so opening a dark page from a dark application does not
- * flash a white browser tab.
- *
- * @param {string} authorizeUrl - URL returned by the kernel's sign-in attempt
- * @param {boolean} dark - whether the desktop is in dark mode
- * @returns {string}
- */
-export function platformLoginUrl(authorizeUrl, dark) {
-  const url = new URL(authorizeUrl)
-  url.searchParams.set('theme', dark ? 'dark' : 'light')
+export function withPlatformLoginTheme(raw, scheme = 'light') {
+  const url = isPlatformLoginUrl(raw)
+  if (url === null) return null
+  const theme = scheme === 'dark' ? 'dark' : 'light'
+  url.searchParams.set('theme', theme)
   return url.href
 }

@@ -1,87 +1,80 @@
 {
-  "_comment": "DSH 社区壳配置。改这里，不用动代码。路径用绝对路径；相对路径相对于本配置文件所在目录（即壳根目录）。所有 _comment_* 字段都是说明，代码会自动忽略，可随意删。",
+  "_comment": "DSH Deepin/UOS 壳配置。改这里或每用户覆盖份（~/.config/dsh-deepin-shell/config.json），不用动代码。所有 _comment 字段会被忽略。",
+
   "launcher": {
-    "_comment": "启动器段：start-shell.sh 读取这里决定如何拉起壳。改路径后 sh 会自动核对存在性。",
+    "_comment_electron": "Electron 二进制绝对路径；留空=自动检测（PATH→私有 runtime→常见位置）。全局只读，多用户机器勿填绝对路径。",
     "electron": "",
-    "_comment_electron": "Electron 二进制绝对路径。留空=让 start-shell.sh 自动按 PATH→常见位置→私有 runtime 目录检测；仅当你想强制指定某个 Electron 时才填绝对路径（注意这是全局只读配置，多用户机器上填绝对路径会覆盖所有人的自动检测）。",
+    "_comment_systemDsh": "系统 dsh 可执行文件；留空=自动检测。壳用它作为内核，不另下载 bundled 版本。",
     "systemDsh": "",
-    "_comment_systemDsh": "系统 dsh 可执行文件。留空=自动检测（PATH 或 /usr/local/bin/dsh 等）。sh 把它作为 DSH_KERNEL_BIN 传给壳，作为真正的内核来跑。",
+    "_comment_nodeBinDir": "系统 node 所在 bin 目录；留空=自动检测并加入 PATH。",
     "nodeBinDir": "",
-    "_comment_nodeBinDir": "系统 node 所在的 bin 目录。留空=自动检测并把检测到的目录加进 PATH，供系统内核模式用 node 跑 dsh。",
-    "userDataDir": "~/.local/share/dsh-desktop/data-shell",
-    "_comment_userDataDir": "壳的 Electron userData 目录。默认进当前用户目录（~ 展开为 $HOME），多用户互不干扰。相对路径以壳根目录为基准解析（不推荐，会落在全局 /opt 下被多用户抢占）。DSH_HOME 就在它下面的 kernel.homeSubdir 里，日志也落在这里。换它就等于整体换工作目录。",
-    "telemetryMode": "DISABLED",
-    "_comment_telemetryMode": "遥测开关，值传给环境变量 DSH_TELEMETRY_MODE。DISABLED 表示关闭内核上报。"
+    "_comment_userDataDir": "Electron userData 目录。~ 展开为 $HOME，多用户互不干扰。",
+    "userDataDir": "~/.local/share/dsh-deepin-shell/data-shell",
+    "_comment_telemetryMode": "传给内核 DSH_TELEMETRY_MODE。DISABLED=关闭上报。",
+    "telemetryMode": "DISABLED"
   },
+
   "kernel": {
-    "_comment": "内核段：决定 dsh 内核怎么起、DSH_HOME 落在哪。",
+    "_comment_homeSubdir": "DSH_HOME 位置（默认那一家）。~ 展开为绝对路径；相对路径拼在 userDataDir 下。",
     "homeSubdir": "~/.dsh",
-    "_comment_homeSubdir": "DSH_HOME 的位置，也就是「默认那一家」。相对路径会拼在 launcher.userDataDir 之下；绝对路径则直接使用。它还不是全部：壳还能登记更多 Home 并在托盘里切换（清单在 userData/dsh-homes.json），启动时的优先级是 命令行 --dsh-home > 环境变量 DSH_HOME > 上次记住的选择 > 这里的值。注意：指向一个正在被别的 dsh 实例使用的目录，意味着两边共用同一份内核 home——两条飞书 bot 长连接会互相抢占，入站消息会丢。",
+    "_comment_profile": "内核 profile；web=带 Web UI 的桌面模式。desktop 为官方 Electron 独占，勿用。",
     "profile": "web",
-    "_comment_profile": "dsh 启动 profile，默认 web（带 Web UI 的桌面模式）。",
+    "_comment_noOpen": "true=不让内核自己开浏览器，由壳加载页面。",
     "noOpen": true,
-    "_comment_noOpen": "启动后是否不让 dsh 自己开浏览器。true 表示由壳自己加载页面，不抢默认浏览器。",
+    "_comment_directoryPicker": "auto=Linux 有 zenity/kdialog 用原生否则降级浏览；browse/native 强制。",
     "directoryPicker": "auto",
-    "_comment_directoryPicker": "目录选择器策略。auto=跟随官方逻辑（Linux 上有 zenity 或 kdialog 就用原生对话框，两者都没有则自动降级为浏览模式）；browse=强制浏览模式；native=强制原生对话框（无 zenity/kdialog 的 Linux 上会静默失效，仅调试用）。",
-    "exitPolicy": "ask-always",
-    "_comment_exitPolicy": "退出确认策略。ask-always=每次退出都弹确认框（默认，因本壳无法像官方那样精确问 Host 是否有任务在跑，故取最保守档）；ask-if-busy=仅在页面观察到内核忙时才问（DOM 观察近似，非官方精确查询）；never=直接退出不询问。"
+    "_comment_exitPolicy": "ask-always / ask-if-busy / never。本壳无法精确问 Host 是否有任务，默认最保守。",
+    "exitPolicy": "ask-always"
   },
-  "browser": {
-    "_comment": "浏览器段：应用里点开的网页链接去哪。",
-    "openLinksInSystemBrowser": true,
-    "_comment_openLinksInSystemBrowser": "true=聊天等界面里的 http/https 链接默认交给系统默认浏览器打开（非 dsh 网站一律出壳）；false=保留内核默认，在右侧栏内置浏览器里打开（需侧栏浏览器可用）。壳通过最高优先级的 patch 覆盖层把该偏好写进 ui-chat.linkOpening，因此应用内「设置 → 通用设置 → 网页链接默认打开方式」会被这里覆盖；想改回侧栏请把此项设为 false 并重启壳。"
-  },
+
   "supervisor": {
-    "_comment": "内核守护段：内核崩溃/退出时的自动重启策略（指数退避）。来自官方壳 restart-policy 的复刻。",
+    "_comment": "内核崩溃/退出的指数退避重启。",
     "maxRestartsInWindow": 5,
-    "_comment_maxRestartsInWindow": "滚动窗口内最多重试次数。超过就放弃，并弹错误页告诉你内核回不来了。",
     "restartWindowMs": 600000,
-    "_comment_restartWindowMs": "重试计数的滚动窗口（毫秒）。这里是 10 分钟，窗口外的旧退出不计入次数。",
     "baseDelayMs": 2000,
-    "_comment_baseDelayMs": "首次重试延迟（毫秒）。之后每次翻倍，直到撞到 maxDelayMs 封顶。",
     "maxDelayMs": 30000,
-    "_comment_maxDelayMs": "重试延迟上限（毫秒）。翻倍到此即封顶，不再增长。",
-    "readinessTimeoutMs": 240000,
-    "_comment_readinessTimeoutMs": "单次启动等待内核就绪（打出 dsh web: 行）的超时。超时算这次启动失败、进入重试。实测本机内核启动耗时在 45~120+ 秒间波动（11 个插件 + 4 个 MCP 服务器串行初始化），原 90 秒不够，故放宽到 240 秒。"
+    "_comment_readinessTimeoutMs": "单次启动等待内核就绪上限。11 插件+4 MCP 串行初始化实测波动大，放宽到 240s。",
+    "readinessTimeoutMs": 240000
   },
+
   "renderer": {
-    "_comment": "渲染段：Electron 渲染进程（也就是那个 Web 页面）崩溃时的自愈上限。",
+    "_comment": "渲染进程崩溃自愈上限。",
     "maxRecoveries": 3,
-    "_comment_maxRecoveries": "渲染进程崩溃后，窗口最多自动 reload 恢复的次数。超过说明页面真加载不出来，再刷只是死循环。",
-    "recoveryWindowMs": 60000,
-    "_comment_recoveryWindowMs": "恢复次数计数的滚动窗口（毫秒）。"
+    "recoveryWindowMs": 60000
   },
+
+  "_comment_splashMinMs": "就绪后启动页至少再停留多久（ms），好看清内核日志。",
   "splashMinMs": 3000,
-  "_comment_splashMinMs": "启动页最短展示时长（毫秒）。内核就绪后，启动页至少再停留这么久，好让你看清内核启动日志；0 表示就绪即切走。默认 3000。",
+
+  "_comment_notifyOnComplete": "是否在任务完成时弹系统通知。完成信号来自内核 $events 事件流的 api-session/status（true→false），并附最后一轮回复摘要与工具名；同一会话 60 秒节流。托盘 tooltip 仍实时显示“生成中”。",
+  "notifyOnComplete": true,
+
   "tray": {
-    "_comment": "托盘段：系统托盘菜单的行为与文案。",
     "summonAccelerator": "CommandOrControl+Shift+Space",
-    "_comment_summonAccelerator": "全局快捷键，一键召唤/隐藏主窗口。CommandOrControl 在 macOS 是 Cmd、其它系统是 Ctrl。",
     "showBalance": false,
-    "_comment_showBalance": "是否在托盘菜单显示「余额 / 充值」入口。true 才会出现那一行。",
-    "rechargeUrl": "https://platform.deepseek.com/top_up",
-    "_comment_rechargeUrl": "充值页地址。点托盘里的余额/充值行会用浏览器打开它。"
+    "rechargeUrl": "https://platform.deepseek.com/top_up"
   },
+
   "updates": {
-    "_comment": "更新段：启动页和菜单通过 GitHub/Gitee Releases 检查新版本，下载对应架构的 deb 并交给系统安装器。enabled=false 可完全关闭。",
+    "_comment": "检查更新：按 providers 顺序查三平台 Release，发现新版下载 deb 到 downloadDir 并提示 sudo apt install。仓库地址沿用旧项目 dsh-desktop-deepin（代码已由本壳覆盖）。",
     "enabled": true,
-    "_comment_enabled": "自动更新总开关。false 时启动页不检查，菜单也只提示当前版本。",
-    "provider": "auto",
-    "_comment_provider": "更新源：auto=同时查 GitHub 和 Gitee 取最高版本；github；gitee。",
+    "_comment_providers": "更新源降级顺序：GitHub → Gitee → AtomGit；某平台失败或无新版自动跳下一个。",
+    "providers": ["github", "gitee", "atomgit"],
     "owner": "westanke",
-    "_comment_owner": "GitHub owner。",
+    "_comment_repo": "仓库名保持不变；新壳代码已覆盖该仓库，其 Release 即本壳更新源。",
     "repo": "dsh-desktop-deepin",
-    "_comment_repo": "GitHub 仓库名。",
-    "giteeOwner": "westanke",
-    "_comment_giteeOwner": "Gitee owner。",
-    "giteeRepo": "dsh-desktop-deepin",
-    "_comment_giteeRepo": "Gitee 仓库名。",
-    "autoDownload": false,
-    "_comment_autoDownload": "保留字段，当前由用户在更新提示里确认后才下载。",
-    "startupCheck": true,
-    "_comment_startupCheck": "启动时在加载页检查更新，发现新版本时先让用户选择是否更新。",
-    "startupCheckTimeoutMs": 2500,
-    "_comment_startupCheckTimeoutMs": "启动检查的超时（毫秒）。超时或网络失败会静默继续启动。"
+    "autoDownload": true,
+    "downloadDir": "~/.dsh-desktop/updates"
   },
-  "_comment_homeSubdir": "DSH_HOME 的位置，也就是「默认那一家」。相对路径会拼在 launcher.userDataDir 之下；绝对路径则直接使用。壳还能登记更多 Home 并在托盘里切换（清单在 userData/dsh-homes.json），启动优先级是 命令行 --dsh-home > 环境变量 DSH_HOME > 上次记住的选择 > 这里的值。详见 README 的《多个内核 Home（可选切换）》。"
+
+  "plugins": {
+    "_comment": "首次启动与每次 deb 升级后补齐这四个；已装的不覆盖版本。",
+    "ensureOnStart": true,
+    "packages": [
+      "@xmanrui/dsh-im",
+      "dsh-remote-bridge",
+      "dsh-armory",
+      "dshmarket"
+    ]
+  }
 }

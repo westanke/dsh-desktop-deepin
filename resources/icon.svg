@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="DeepSeek Harness 桌面壳图标">
+  <title>DeepSeek Harness 桌面壳</title>
+  <defs>
+    <!-- 纯手工绘制的蓝色系渐变，无第三方素材、无版权问题。 -->
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#63a4ff"/>
+      <stop offset="1" stop-color="#1e5fd0"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.65"/>
+    </linearGradient>
+  </defs>
+  <!-- 底盘 -->
+  <circle cx="64" cy="64" r="62" fill="url(#bg)"/>
+  <circle cx="64" cy="64" r="62" fill="none" stroke="#12428f" stroke-opacity="0.35" stroke-width="2"/>
+  <!-- 内圈高光 -->
+  <circle cx="64" cy="64" r="49" fill="none" stroke="url(#ring)" stroke-width="3"/>
+  <!-- 抽象「D」形：白色开口环 + 蓝色内核，象征壳包着运行时 -->
+  <path d="M46 36 h18 c17 0 28 12 28 28 s-11 28 -28 28 h-18 z"
+        fill="none" stroke="#ffffff" stroke-width="10" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="11" fill="#ffffff"/>
+  <circle cx="64" cy="64" r="5" fill="#1e5fd0"/>
+  <!-- 右上小星点，增加辨识度 -->
+  <circle cx="99" cy="34" r="5" fill="#ffffff" fill-opacity="0.9"/>
+</svg>

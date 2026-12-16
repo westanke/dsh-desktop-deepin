@@ -1,0 +1,18 @@
+Package: dsh-deepin-shell
+Version: 1.0.0
+Section: devel
+Priority: optional
+Architecture: amd64
+Depends: bash, curl | wget, tar, gzip, ca-certificates, unzip
+Provides: deepseek-harness-desktop
+Replaces: deepseek-harness-desktop
+Conflicts: deepseek-harness-desktop
+Maintainer: DeepSeek Harness Desktop Community <noreply@example.com>
+Description: DeepSeek Harness 桌面壳（Deepin / UOS / Linux amd64）
+ 面向 Deepin / UOS 的 Electron 桌面壳，把命令行 agent 运行时 dsh 包进窗口，
+ 双击即用。
+ .
+ 本包只含壳代码（约 160KB），不声明 electron / node 依赖：Electron ≥ 33、
+ Node ≥ 22.24 与 dsh 内核由 tools/bootstrap.sh 在首次运行时从国内镜像按需
+ 下载到 ~/.dsh-desktop/runtime/，不碰系统目录、不需要 root。
+Homepage: https://github.com/westanke/dsh-deepin-shell

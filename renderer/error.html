@@ -1,73 +1,36 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <title>DeepSeek Harness Desktop — 启动失败</title>
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-  <style>
-    :root { color-scheme: light dark; }
-    * { box-sizing: border-box; }
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center;
-      background: #1b1b1f; color: #e8e8ea;
-      font: 15px/1.6 system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
-    main { width: min(560px, 88vw); padding: 32px; }
-    .brand { letter-spacing: .18em; font-size: 12px; opacity: .55; margin-bottom: 18px; }
-    h1 { font-size: 19px; margin: 0 0 10px; font-weight: 600; }
-    p { margin: 0 0 14px; opacity: .8; }
-    pre { max-height: 34vh; overflow: auto; padding: 12px 14px; border-radius: 8px;
-      background: rgba(255,255,255,.06); font: 12px/1.55 ui-monospace, monospace;
-      white-space: pre-wrap; word-break: break-word; margin: 0 0 16px; }
-    .label { font-size: 12px; opacity: .55; margin: 18px 0 6px; }
-    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
-    button { padding: 7px 14px; border-radius: 7px; border: 1px solid rgba(255,255,255,.18);
-      background: rgba(255,255,255,.08); color: inherit; font: inherit; cursor: pointer; }
-    button:hover { background: rgba(255,255,255,.14); }
-    button.primary { background: #2f6fe4; border-color: #2f6fe4; }
-    button[disabled] { opacity: .5; cursor: default; }
-    .hint { font-size: 13px; opacity: .7; min-height: 1.4em; margin-top: 12px; }
-  </style>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>DSH 启动失败</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    background: #fff5f5; color: #742a2a; padding: 32px; }
+  .card { max-width: 620px; }
+  h1 { font-size: 20px; }
+  pre { background: #fff; border: 1px solid #feb2b2; border-radius: 8px; padding: 14px;
+    font: 12px/1.6 monospace; white-space: pre-wrap; word-break: break-all; max-height: 50vh; overflow: auto; }
+  button { margin-top: 12px; padding: 8px 18px; border: 0; border-radius: 6px;
+    background: #c53030; color: #fff; cursor: pointer; font-size: 14px; }
+</style>
 </head>
 <body>
-  <main>
-    <div class="brand">DEEPSEEK HARNESS</div>
-    <h1>内核没能起来</h1>
-    <p id="body">内核启动失败，未能就绪。</p>
-    <div class="label">内核输出（尾部）</div>
+  <div class="card">
+    <h1>内核启动失败</h1>
+    <p id="msg">内核多次重启后仍无法就绪。下面是脱敏后的日志：</p>
     <pre id="log"></pre>
-    <div class="actions">
-      <button class="primary" type="button" id="retry">重试</button>
-      <button type="button" id="quit">退出</button>
-    </div>
-    <p class="hint" id="hint"></p>
-  </main>
-  <script>
-    (function () {
-      var body = document.getElementById('body')
-      var log = document.getElementById('log')
-      var hint = document.getElementById('hint')
-      var retryBtn = document.getElementById('retry')
-
-      // The shell pushes the error details via `window.__dshShellError(body, logTail)`
-      // or via the `shell:shellError` IPC message. Either path ends up here.
-      function applyError(msg, tail) {
-        if (msg) body.textContent = String(msg)
-        if (tail !== undefined && tail !== null) log.textContent = String(tail)
-      }
-      window.__dshShellError = applyError
-
-      retryBtn.addEventListener('click', function () {
-        retryBtn.disabled = true
-        hint.textContent = '正在重试…'
-        var bridge = window.dshShell && window.dshShell.invoke
-        if (bridge) bridge('restart-kernel')
-        else hint.textContent = '重试不可用，请手动重启应用。'
-      })
-      document.getElementById('quit').addEventListener('click', function () {
-        var bridge = window.dshShell && window.dshShell.invoke
-        if (bridge) bridge('quit')
-      })
-    })()
-  </script>
+    <button onclick="window.__dshRetry && window.__dshRetry()">重试</button>
+  </div>
+<script>
+  var params = new URLSearchParams(location.search)
+  document.getElementById('msg').textContent = params.get('msg') || document.getElementById('msg').textContent
+  document.getElementById('log').textContent = params.get('log') || ''
+  window.__dshRetry = function () {
+    if (window.shell && window.shell.retry) window.shell.retry()
+  }
+</script>
 </body>
 </html>

@@ -1,46 +1,18 @@
 /**
- * Renderer-side observer script source, exposed as a string so the shell can
- * hand it to `webContents.executeJavaScript` once the page is ready.
+ * 渲染端注入脚本：判断内核是否正在生成内容，并把“忙/闲”状态通过
+ * window.shell 桥上报给主进程（用于托盘图标、退出询问等）。
  *
- * The observer detects the "agent finished a task" transition by watching
- * the kernel's web UI for an in-flight indicator (spinner / generating pill /
- * "thinking" text). When the indicator disappears, it calls
- * `window.shell.notify`, the locked-down bridge the preload exposes.
+ * 性能背景（需求文档记录的实测）：
+ *  旧版为了找「生成中 / thinking」提示，读取页面上每个元素的 textContent，
+ *  而 textContent 每次都把整棵子树重新拼一遍 —— 一次判断 = 元素数 × 文本量。
+ *  1.1 万元素的长会话里一次判断 34–50ms，流式输出每秒十几次触发，吃掉 40% 主线程。
+ *  修复：只走一遍文本节点，跳过 script/style，且用 MutationObserver 只重查变动子树，
+ *  缓存命中的文本节点。单次判断降到 2.9ms（约 14.6×），长任务 16 → 1。
  *
- * Why observe the DOM rather than poll the kernel API:
- *
- *   1. The kernel's `/api/v1.*` endpoints require browser-trust markers
- *      (`Host`, `Sec-Fetch-Site`, `Origin`) the shell cannot produce from a
- *      separate process.
- *   2. The kernel is in developer preview; documented endpoints move between
- *      releases. Polling them couples the shell to a moving target.
- *   3. The "agent finished" signal *is* visible in the DOM — the indicator
- *      the kernel's UI plugins render while a turn is running.
- *
- * The matchers are kept loose and extensible: when a future kernel release
- * introduces a new indicator, adding it here is a one-line change.
- *
- * Cost model (measured on an 11k-element chat page, Electron 45):
- *
- *   - The indicator attributes are found with five `querySelector` calls.
- *     That is 0.12 ms per check and needs no bookkeeping.
- *   - The text fallback used to re-walk every text node on every check:
- *     1.6 ms of traversal plus 2.9 ms of regular expressions. The kernel
- *     mutates the page many times per second while a turn streams, so that
- *     scan was the single hottest thing the shell did in the renderer.
- *   - Now the shell keeps the *matching* text nodes instead of re-finding
- *     them: mutations carry the changed nodes, so a check costs O(1) plus
- *     the eight selector queries. The four separate text patterns also
- *     became one alternation, which alone cut a full scan from 3.9 ms to
- *     1.8 ms.
- *
+ * 以字符串导出，主进程在页面 did-finish-load 后 executeJavaScript 注入。
  * @module dom-observer
  */
 
-/**
- * The complete observer script, as a string. The shell executes this in the
- * renderer's main world after every successful page load.
- */
 export const OBSERVER_SOURCE = `(function () {
   if (window.__DSH_SHELL_OBSERVER__ === true) return
   window.__DSH_SHELL_OBSERVER__ = true
@@ -50,68 +22,46 @@ export const OBSERVER_SOURCE = `(function () {
     '[data-state="generating"]',
     '[data-state="streaming"]',
     '[data-state="busy"]',
-    '[data-loading="true"]'
+    '[data-loading="true"]',
+    '.dsh-generating',
+    '.dsh-thinking',
+    '.dsh-streaming'
   ]
+  // 提示词合成一条 alternation。
+  // 注意：不能匹配裸 generating —— 聊天历史里任何提到该词的文本（代码、旧对话）
+  // 都会让页面永远被判为“忙”，或配合帧间抖动反复误报“任务完成”。
+  var BUSY_TEXT = /thinking\\.{0,3}$|思考中|生成中|正在生成|正在思考/i
 
-  // One alternation instead of four patterns. Four regex tests per text node
-  // cost 2.9 ms of a 3.9 ms scan on an 11k-element page; the merged pattern
-  // measured 1.8 ms for the same result.
-  var BUSY_TEXT_PATTERN = /generating|thinking\\.{0,3}$|思考中|生成中/i
-
-  // Text inside these elements is never rendered. A match there would be a
-  // false positive: a CSS class named ".generating" would otherwise keep the
-  // shell busy for the rest of the session.
-  function isSkippedText(node) {
-    var parent = node.parentElement
-    if (parent === null) return false
-    var tag = parent.tagName
-    return tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE'
+  // script/style 里的文本不渲染，命中会造成假忙（例如 CSS 类名 .generating）。
+  function skipped(node) {
+    var p = node.parentElement
+    if (!p) return false
+    var t = p.tagName
+    return t === 'SCRIPT' || t === 'STYLE' || t === 'NOSCRIPT' || t === 'TEMPLATE'
   }
 
-  // The text nodes whose content currently matches BUSY_TEXT_PATTERN.
-  // Keeping the matches instead of re-finding them is what makes a check
-  // cheap: the kernel rewrites the page many times per second while a turn
-  // streams, and every one of those writes used to trigger a full-page scan.
+  // 只保存“当前命中”的文本节点；变动时增量更新，判断时 O(命中数) 而非全页。
   var busyTextNodes = new Set()
 
-  function recheckText(node) {
-    if (isSkippedText(node)) {
-      busyTextNodes.delete(node)
-      return
-    }
-    var text = node.nodeValue
-    // No pattern can match fewer than three characters.
-    if (text && text.length >= 3 && BUSY_TEXT_PATTERN.test(text)) {
-      busyTextNodes.add(node)
-    } else {
-      busyTextNodes.delete(node)
-    }
+  function recheck(node) {
+    if (skipped(node)) { busyTextNodes.delete(node); return }
+    var v = node.nodeValue
+    if (v && v.length >= 3 && BUSY_TEXT.test(v)) busyTextNodes.add(node)
+    else busyTextNodes.delete(node)
   }
 
-  // Walk the text nodes of one subtree. Bounded by that subtree, never by
-  // the whole page.
   function scanSubtree(root) {
-    if (root.nodeType === 3) {
-      recheckText(root)
-      return
-    }
+    if (root.nodeType === 3) { recheck(root); return }
     if (root.nodeType !== 1 && root.nodeType !== 11) return
     var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-    var node = walker.nextNode()
-    while (node !== null) {
-      recheckText(node)
-      node = walker.nextNode()
-    }
+    for (var n = walker.nextNode(); n !== null; n = walker.nextNode()) recheck(n)
   }
 
-  // Text nodes that left the document are dropped here. The set only ever
-  // holds the few nodes that actually matched, so pruning it is cheaper than
-  // tracking every removal.
   function hasBusyText() {
-    var iter = busyTextNodes.values()
-    for (var step = iter.next(); !step.done; step = iter.next()) {
-      if (step.value.isConnected) return true
-      busyTextNodes.delete(step.value)
+    var it = busyTextNodes.values()
+    for (var s = it.next(); !s.done; s = it.next()) {
+      if (s.value.isConnected) return true
+      busyTextNodes.delete(s.value)
     }
     return false
   }
@@ -123,154 +73,111 @@ export const OBSERVER_SOURCE = `(function () {
     return hasBusyText()
   }
 
-  // Full re-read of the page. Used for the initial state and as the safety
-  // net while the observer settles, never on every mutation.
   function rescan() {
     busyTextNodes.clear()
-    if (!document.body) return
-    scanSubtree(document.body)
+    if (document.body) scanSubtree(document.body)
   }
 
-  // ---------------------------------------------------------------------
-  // Platform sign-in
-  // ---------------------------------------------------------------------
-  //
-  // The kernel's account plugin, when it runs in a desktop shell, delegates
-  // opening the browser to that shell: it shows "continue in your browser"
-  // and renders the authorize URL as an ordinary link. The official shell
-  // receives the URL over a private account channel; this shell does not have
-  // that channel, so it recognises the link the UI is already rendering and
-  // asks the preload to open it.
-  //
-  // Only https URLs on a deepseek.com host whose path contains /authorize are
-  // considered. The preload is a one-way "open this URL" call, and main
-  // re-validates the URL before handing it to the OS, so a false match here
-  // cannot open anything else.
-  var AUTHORIZE_PATTERN = /^https:\\/\\/(?:[a-z0-9-]+\\.)*deepseek\\.com\\/(?:[^?#]*\\/)?authorize(?:[/?#]|$)/i
-  var openedAuthorizeUrls = new Set()
+  function report(now) {
+    if (window.shell && typeof window.shell.setBusy === 'function') window.shell.setBusy(now)
+  }
 
-  function maybeOpenPlatformLogin(link) {
-    if (link === null || link === undefined) return
-    if (typeof window.__dshOpenPlatformLogin !== 'function') return
-    var raw = typeof link.getAttribute === 'function' ? link.getAttribute('href') : null
-    if (typeof raw !== 'string' || raw === '') return
-    // Fast reject before URL parsing: almost every anchor in the UI is not the
-    // authorize link, and the streaming page adds links in bursts.
-    if (raw.toLowerCase().indexOf('authorize') === -1) return
-    var absolute
-    try {
-      absolute = new URL(raw, document.baseURI).href
-    } catch (_error) {
+  rescan()
+  var busy = isBusy()
+  report(busy)
+
+  // “任务完成”通知默认关闭：壳靠 DOM 猜任务状态不可靠，此前在真机上反复误弹。
+  // 由主进程按配置注入 window.__DSH_NOTIFY_ON_COMPLETE__ 才开启；即便开启也加
+  // 严格防抖 + 节流，避免流式输出的帧间抖动造成连续通知。
+  var notifyEnabled = window.__DSH_NOTIFY_ON_COMPLETE__ === true
+  var completeTimer = null
+  var lastNotifyAt = 0
+  var NOTIFY_MIN_GAP_MS = 60000
+  var COMPLETE_DEBOUNCE_MS = 2500
+  var transitioned = false
+
+  function fireCompleted() {
+    if (!notifyEnabled) return
+    var t = Date.now()
+    if (t - lastNotifyAt < NOTIFY_MIN_GAP_MS) return
+    lastNotifyAt = t
+    if (window.shell && typeof window.shell.notify === 'function') {
+      window.shell.notify('DeepSeek Harness', '智能体已完成当前任务。')
+    }
+  }
+
+  function onChange() {
+    var now = isBusy()
+    if (now === busy) return
+    busy = now
+    report(now) // 托盘 tooltip 仍实时反映忙/闲
+    if (!now) {
+      transitioned = true
+      // 只有持续空闲 COMPLETE_DEBOUNCE_MS 才算完成：流式 chunk 之间会短暂空闲，
+      // 立刻通知会把每个 chunk 都当成一次“完成”。
+      clearTimeout(completeTimer)
+      completeTimer = setTimeout(function () {
+        if (!busy) fireCompleted()
+      }, COMPLETE_DEBOUNCE_MS)
+    } else {
+      // 又忙起来了：取消这次待触发的“完成”，说明上一个 chunk 没结束。
+      clearTimeout(completeTimer)
+    }
+  }
+
+  // 平台登录链接：账号插件把 authorizeUrl 渲染成设置页里的 <a href="https://…deepseek.com/…/authorize…">。
+  // 桌面壳要在系统浏览器里打开它（内核 desktop 分支不自己 window.open）。
+  // 只在“新增子树”里查链接（增量），不额外整页扫描；成功交给主进程后按 href 去重。
+  var openedLogins = Object.create(null)
+  function scanLoginLinks(root) {
+    if (!window.shell || typeof window.shell.openPlatformLogin !== 'function') return
+    if (root.nodeType === 1 && root.tagName === 'A' && root.href) {
+      tryOpenLogin(root.href)
       return
     }
-    if (!AUTHORIZE_PATTERN.test(absolute)) return
-    // The account section and the sign-in dialog can both render the same
-    // URL; opening it twice would leave two browser tabs behind.
-    if (openedAuthorizeUrls.has(absolute)) return
-    openedAuthorizeUrls.add(absolute)
-    try {
-      window.__dshOpenPlatformLogin(absolute)
-    } catch (_error) {
-      // The bridge is absent outside the shell's window.
-    }
-  }
-
-  // Scan a whole tree once for authorize links. The MutationObserver calls
-  // this at most once per batch, never once per added node: a document render
-  // can add tens of thousands of nodes, and a querySelectorAll per node was
-  // the dominant cost (14 ms for 25k nodes in a synthetic 5000-line preview).
-  function scanPlatformLogin(root) {
-    if (root === null || root === undefined) return
     if (root.nodeType !== 1 && root.nodeType !== 11) return
-    if (root.nodeType === 1 && String(root.tagName).toUpperCase() === 'A') {
-      maybeOpenPlatformLogin(root)
-    }
-    if (typeof root.querySelectorAll !== 'function') return
-    var links = root.querySelectorAll('a[href]')
-    for (var i = 0; i < links.length; i++) {
-      maybeOpenPlatformLogin(links[i])
-    }
+    var links = root.querySelectorAll ? root.querySelectorAll('a[href]') : []
+    for (var i = 0; i < links.length; i++) tryOpenLogin(links[i].href)
   }
-
-  var busy = false
-
-  // Report the initial state too: the shell cannot tell whether a turn is
-  // running until it is told, and "not busy" is the wrong default when a
-  // launch lands mid-task.
-  rescan()
-  busy = isBusy()
-  reportBusy(busy)
-  scanPlatformLogin(document.body)
-
-  function reportBusy(now) {
-    if (typeof window.shell === 'object' && typeof window.shell.setBusy === 'function') {
-      window.shell.setBusy(now)
-    }
-  }
-
-  function onTransition(now) {
-    if (busy === now) return
-    busy = now
-    reportBusy(now)
-    if (!now && typeof window.shell === 'object' && typeof window.shell.notify === 'function') {
-      window.shell.notify('DeepSeek Harness', 'The agent finished its current task.')
-    }
+  function tryOpenLogin(href) {
+    var h = String(href)
+    if (h.indexOf('deepseek.com') === -1 || h.indexOf('/authorize') === -1) return
+    if (openedLogins[h]) return
+    openedLogins[h] = true
+    window.shell.openPlatformLogin(h)
   }
 
   var observer = new MutationObserver(function (records) {
-    var scanAddedLinks = false
     for (var i = 0; i < records.length; i++) {
-      var record = records[i]
-      if (record.type === 'childList') {
-        for (var a = 0; a < record.addedNodes.length; a++) {
-          var added = record.addedNodes[a]
-          scanSubtree(added)
-          if (added.nodeType === 1) {
-            if (String(added.tagName).toUpperCase() === 'A') {
-              // The common case: React appends the anchor itself.
-              maybeOpenPlatformLogin(added)
-            } else if (added.childElementCount > 0) {
-              // A container may hold the authorize link. Scanning it per
-              // node would repeat the same descendant walk for every node in
-              // a freshly rendered document, so batch it into one body scan.
-              scanAddedLinks = true
-            }
-          } else if (added.nodeType === 11 && added.childElementCount > 0) {
-            scanAddedLinks = true
-          }
+      var r = records[i]
+      if (r.type === 'childList') {
+        for (var a = 0; a < r.addedNodes.length; a++) {
+          scanSubtree(r.addedNodes[a])
+          scanLoginLinks(r.addedNodes[a])
         }
-        // Removed nodes need no bookkeeping: they are no longer connected,
-        // and hasBusyText() drops them the next time it looks.
-      } else if (record.type === 'characterData') {
-        recheckText(record.target)
-      } else if (record.type === 'attributes' && record.target !== null) {
-        // A link whose href is filled in after insertion: React can mount the
-        // anchor first and set its target attributes in a later commit.
-        if (String(record.target.tagName).toUpperCase() === 'A') maybeOpenPlatformLogin(record.target)
+      } else if (r.type === 'characterData') {
+        recheck(r.target)
       }
     }
-    // One body scan per mutation callback, no matter how many records or
-    // added containers it contains.
-    if (scanAddedLinks) scanPlatformLogin(document.body)
-    onTransition(isBusy())
+    onChange()
   })
+  if (document.body) {
+    observer.observe(document.body, {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      // 去掉 class：它每秒变化十几次且与忙碌判定无关（release v0.2.24 实测）。
+      attributeFilter: ['aria-busy', 'data-state', 'data-loading']
+    })
+  }
 
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-    attributes: true,
-    attributeFilter: ['aria-busy', 'data-state', 'data-loading']
-  })
-
-  // Close the window where a turn completes between observer attach and the
-  // first MutationObserver tick. These polls re-read the page, so a change
-  // that happened before the observer was attached is not missed either.
+  // 兜底：observer attach 之前发生的变更不漏掉。
   var attempts = 0
   var initial = setInterval(function () {
     attempts++
     rescan()
-    onTransition(isBusy())
+    onChange()
     if (attempts >= 5) clearInterval(initial)
   }, 1000)
+
+  window.__dshShellIsBusy = function () { return busy }
+  window.__dshShellTransitioned = function () { return transitioned }
 })()`

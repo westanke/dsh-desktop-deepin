@@ -1,37 +1,56 @@
 #!/usr/bin/env bash
-# 运行时自举：在没有任何 Node/Electron 的机器上把壳跑起来。
+# 运行时自举：探测 Electron / Node / dsh 内核，缺失时从国内源下载到用户私有目录。
 #
-# 为什么必须用纯 shell 写：这个脚本的职责就是「检查 Node 在不在并把它装上」，
-# 如果它自己需要 Node 才能运行，那么 Node 缺失时它根本启动不了——一个自举
-# 循环。所以这里只用 bash + curl/wget + tar/unzip，这些在 Debian/UOS 基础
-# 系统里必定存在。
+# 为什么必须是纯 bash：本脚本的职责就是「检查 Node 在不在，缺了把它装上」。
+# 若它自己需要 Node 才能运行，Node 缺失时便陷入自举死循环。故只用
+# bash + coreutils + curl/wget + tar/unzip，不依赖 jq，也不写 /tmp
+# （所有临时文件与日志都落在 ~/.dsh-desktop 内）。
 #
-# 检测顺序：config.json 指定 → PATH → 常见安装位置 → 私有运行时目录。
-# 缺失时优先从国内镜像下载（上游源在大陆经常不可达）。
+# 检测顺序：成功印记 → 配置指定路径 → PATH → 常见安装位置 → 私有 runtime 目录。
+# 全部就绪后把解析出的绝对路径写回「用户覆盖份」配置：
+#   ~/.config/dsh-deepin-shell/config.json（改动前备份为 config.json.bak-bootstrap）
+# 全局份 /opt/.../config.json 保持只读，不碰系统目录、不需要 root。
 #
 # 用法：
-#   bootstrap.sh check     只检测，报告缺什么（exit 1 表示有缺失）
-#   bootstrap.sh install   检测并下载缺失项
-#   bootstrap.sh run       保证就绪后启动壳
+#   bash tools/bootstrap.sh check       只检测，报告缺什么（有缺失 exit 1）
+#   bash tools/bootstrap.sh install     检测并补齐缺失项，成功后写回配置
+#   bash tools/bootstrap.sh run         保证就绪后启动壳
+#   bash tools/bootstrap.sh --postinst  deb postinst 后台静默下载（只写日志）
+#
+# 环境变量：
+#   DSH_NO_POSTINST_DOWNLOAD=1   --postinst 模式直接跳过（批量部署 / 离线机）
+#   NODE_WANT / ELECTRON_WANT    覆盖要下载的固定版本（一般不用改）
+#
 set -uo pipefail
 
-# 用 bash 参数展开取目录，不调用外部 dirname —— 这个脚本要能在
-# 工具极度精简的环境里跑起来，任何外部命令依赖都是风险。
+# ── 路径（用参数展开取目录，不依赖外部 dirname）──────────────────────────
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 SCRIPT_DIR="${SCRIPT_PATH%/*}"
 [ "$SCRIPT_DIR" = "$SCRIPT_PATH" ] && SCRIPT_DIR="."
 SHELL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-CONFIG="$SHELL_DIR/config.json"
-# 每用户覆盖配置：全局 /opt/.../config.json 只读，用户改的东西落这里。
-USER_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dsh-desktop"
+GLOBAL_CONFIG="$SHELL_DIR/config.json"
+# 注意：src/config.js 的 defaultUserConfigPath() 固定用 $HOME/.config，
+# 不读 XDG_CONFIG_HOME。这里必须与它逐字一致，否则写回的配置壳读不到。
+USER_CONFIG_DIR="${HOME}/.config/dsh-deepin-shell"
 USER_CONFIG="$USER_CONFIG_DIR/config.json"
-RUNTIME_DIR="${HOME}/.dsh-desktop/runtime"
+USER_HOME_DIR="${HOME}/.dsh-desktop"
+RUNTIME_DIR="$USER_HOME_DIR/runtime"
+MARKER="$USER_HOME_DIR/.bootstrap-ok"
+LOCK_DIR="$RUNTIME_DIR/.bootstrap-install.lock"
+# manifest：记录本壳建到 ~/.local/bin 的软链，卸载时据此精确删除，
+# 不误删用户自己的同名命令。每行格式：<链接名>\t<目标路径>
+LINKS_MANIFEST="$USER_HOME_DIR/.local-bin-links"
+LOCAL_BIN="$HOME/.local/bin"
 
-# 检测结果里的 Electron 状态：空 = 没找到；1 = 找到了但版本旧于本壳要装的
-# 那版（能跑，该升级）；2 = 找到了且版本达标。
-ELECTRON_OUTDATED=0
+# ── 版本要求 ────────────────────────────────────────────────────────────
+# Node 门槛精确到 patch：内核用了 zlib.createZstdDecompress，22.24.0 起才有；
+# 旧版只比 major.minor 会把 22.19 误判为达标。
+NODE_WANT="${NODE_WANT:-v24.24.0}"
+NODE_MIN="${NODE_MIN:-v22.24.0}"
+ELECTRON_WANT="${ELECTRON_WANT:-v45.3.0}"
+ELECTRON_MIN="${ELECTRON_MIN:-v33.0.0}"
 
-# 国内镜像（全部实测可用）。顺序即优先级。
+# ── 国内镜像（顺序即优先级；主源失败自动切备用源）────────────────────────
 NODE_MIRRORS=(
   "https://npmmirror.com/mirrors/node"
   "https://mirrors.huaweicloud.com/nodejs"
@@ -42,270 +61,262 @@ ELECTRON_MIRRORS=(
 )
 NPM_REGISTRY="https://registry.npmmirror.com"
 
-# 版本要求：内核（@deepseek-ai/dsh 0.3.0-rc.2）要求 node
-# ^24.22.3 || >=26.13.1，低于 24.22.3 会 EBADENGINE 并可能用上未测试的 API。
-# NODE_WANT 取满足该要求的低分支稳定版，与 upstream.lock.json 的私有 Node
-# Runtime 版本保持一致（bundled 模式也用这一版）；内核底层用到的
-# zlib.createZstdDecompress 早在 22.15 就有，但那已不是本壳的门槛。
-# Electron 下限是本壳开发验证过的版本，更高版本同样接受。
-NODE_WANT="v24.24.0"
-NODE_MIN_MAJOR=24
-NODE_MIN_MINOR=22
-NODE_MIN_PATCH=3
-# ELECTRON_WANT 是「本壳默认要装的那一版」；ELECTRON_MIN_MAJOR 是「能跑的最低
-# 主版本」（对外承诺：装 33 也能跑，别把用户挡在门外）。两者不是一回事：
-#   - 低于 MIN_MAJOR → 不可用，必须换；
-#   - 高于 MIN_MAJOR 但低于 WANT → 能跑，但本壳已经按 WANT 验证过，应当升级。
-# 只看 MIN_MAJOR 的话，升级壳之后的老用户会一直卡在旧 Electron 上：版本判定
-# 通过 → 不下载 → 仍跑旧版本，升级等于没发生。
-ELECTRON_WANT="v45.3.0"
-ELECTRON_MIN_MAJOR=33
+# ── 日志与输出 ──────────────────────────────────────────────────────────
+VERBOSE=1
+LOG_FILE="$USER_HOME_DIR/bootstrap.log"
+mkdir -p "$USER_HOME_DIR" 2>/dev/null || true
+: >"$LOG_FILE" 2>/dev/null || true
 
-say()  { printf '%s\n' "$*"; }
-ok()   { printf '  ✅ %s\n' "$*"; }
-bad()  { printf '  ❌ %s\n' "$*"; }
-info() { printf '  · %s\n' "$*"; }
+log() {
+  local msg="$*"
+  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >>"$LOG_FILE" 2>/dev/null || true
+  [ "$VERBOSE" -eq 1 ] && printf '%s\n' "$msg"
+}
+ok()   { log "  [OK]   $*"; }
+bad()  { log "  [FAIL] $*"; }
+info() { log "  ·      $*"; }
+die()  { bad "$*"; exit 1; }
 
-# ── 工具可用性 ──────────────────────────────────────────────────────────
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # 基础命令预检：缺了就没法自举，必须明确报出来而不是中途神秘失败。
 require_basics() {
   local missing="" c
-  for c in mkdir rm cp mv sed grep head tar; do
+  for c in mkdir rm cp mv sed grep head date chmod tar; do
     have "$c" || missing="$missing $c"
   done
-  if ! have curl && ! have wget; then
-    missing="$missing curl/wget"
-  fi
-  if ! have unzip && [ "${NEED_UNZIP:-0}" = "1" ]; then
-    missing="$missing unzip"
-  fi
+  if ! have curl && ! have wget; then missing="$missing curl/wget"; fi
   if [ -n "$missing" ]; then
-    bad "缺少基础命令：$missing"
-    say ""
-    say "  这些是自举所需的工具，请先安装："
-    say "    sudo apt install coreutils sed grep tar gzip curl unzip"
+    bad "缺少基础命令：${missing# }"
+    bad "请先安装：sudo apt install coreutils sed grep tar gzip curl unzip ca-certificates"
     return 1
   fi
   return 0
 }
 
-# 下载到文件，返回 0/1。curl 优先，wget 兜底。跟随重定向。
+# 下载到文件（curl 优先，wget 兜底；跟随重定向、有限重试）。
+# 统一进度显示：curl/wget 自带进度条只在 tty 下出现，而本脚本常在
+# postinst 后台（stderr 全部进日志）或桌面启动器（无终端）里跑，那时
+# 内置进度条要么被吞、要么刷一屏控制字符。这里自己按字节数报进度：
+#   - 已知总大小（Content-Length）：报百分比，tty 用 \r 原地刷新，
+#     非 tty 每跨 5% 写一行到日志（可 tail -f）。
+#   - 未知总大小：报已下载 MB 数。
+# 进度一律走 stderr，绝不污染 fetch 的 stdout（校验清单用 $(...) 取内容）。
+human_size() {
+  awk -v n="${1:-0}" 'BEGIN{
+    if (n>=1048576) printf "%.1f MB", n/1048576
+    else if (n>=1024) printf "%.0f KB", n/1024
+    else printf "%d B", n
+  }'
+}
+
+# report_progress <label> <done_bytes> <total_bytes|0> <final 0|1>
+report_progress() {
+  local label="$1" done="${2:-0}" total="${3:-0}" final="${4:-0}"
+  local line
+  if [ "$total" -gt 0 ]; then
+    local pct=$(( done * 100 / total ))
+    [ "$pct" -gt 100 ] && pct=100
+    line="$(printf '  ↓ %-12s %3d%%  %s / %s' "$label" "$pct" "$(human_size "$done")" "$(human_size "$total")")"
+  else
+    line="$(printf '  ↓ %-12s %s 已下载' "$label" "$(human_size "$done")")"
+  fi
+  if [ -t 2 ]; then
+    # 交互终端：原地刷新；结束时补一个换行，避免和后续日志挤在一行。
+    printf '\r%s' "$line" >&2
+    [ "$final" -eq 1 ] && printf '\n' >&2
+  else
+    # 非 tty（后台/日志）：节流到每 5% 或结束写一行，避免刷屏。
+    if [ "$total" -gt 0 ]; then
+      local pct=$(( done * 100 / total ))
+      local bucket=$(( pct / 5 ))
+      if [ "$final" -eq 1 ] || [ "$bucket" -ne "${_progress_bucket:--1}" ]; then
+        _progress_bucket="$bucket"
+        printf '%s  %s\n' "$(date '+%H:%M:%S')" "$line" >&2
+      fi
+    elif [ "$final" -eq 1 ]; then
+      printf '%s  %s\n' "$(date '+%H:%M:%S')" "$line" >&2
+    fi
+  fi
+}
+
+# fetch <url> <dest> [label]
+# label 非空即显示进度。后台启动下载，前台轮询目标文件大小并报进度。
 fetch() {
-  local url="$1" dest="$2"
+  local url="$1" dest="$2" label="${3:-}"
   if have curl; then
-    curl -fSL --retry 2 --connect-timeout 20 -o "$dest" "$url" 2>/dev/null
+    [ -n "$label" ] && info "下载 $label：开始（国内源，断点不续，失败自动换源）"
+    local part="$dest.part" pid rc cur last=0 total=0
+    rm -f "$part" 2>/dev/null || true
+    curl -fSL --retry 2 --connect-timeout 20 --max-time 900 -o "$part" "$url" 2>>"$LOG_FILE" &
+    pid=$!
+    # 尽力拿 Content-Length：HEAD 请求，失败就当未知大小（只报字节数）。
+    total="$(curl -fsSIL --connect-timeout 10 --max-time 25 "$url" 2>/dev/null \
+      | tr -d '\r' | awk 'tolower($1)=="content-length:"{v=$2} END{print v+0}')"
+    [ "$total" -gt 0 ] || total=0
+    _progress_bucket=-1
+    while kill -0 "$pid" 2>/dev/null; do
+      cur="$(stat -c %s "$part" 2>/dev/null || printf 0)"
+      [ -n "$label" ] && report_progress "$label" "$cur" "$total" 0
+      last="$cur"
+      sleep 0.7
+    done
+    wait "$pid"; rc=$?
+    cur="$(stat -c %s "$part" 2>/dev/null || printf "$last")"
+    if [ -n "$label" ] && [ "$rc" -eq 0 ]; then
+      # 收尾报 100%（没拿到总长时用最终大小当分母，显示满格）。
+      report_progress "$label" "$cur" "$([ "$total" -gt 0 ] && printf '%s' "$total" || printf '%s' "$cur")" 1
+    fi
+    if [ "$rc" -eq 0 ] && [ -f "$part" ]; then
+      mv "$part" "$dest" || return 1
+      return 0
+    fi
+    rm -f "$part" 2>/dev/null || true
+    return "${rc:-1}"
   elif have wget; then
-    wget -q -O "$dest" "$url"
+    [ -n "$label" ] && info "下载 $label：开始（wget）"
+    wget -q -T 30 -t 2 -O "$dest" "$url" 2>>"$LOG_FILE"
   else
     return 1
   fi
 }
 
-# 校验下载产物的 sha256。期望值取自与产物同镜像的 SHASUMS256.txt——镜像若被
-# 投毒，攻击者还得同时篡改上游签名的清单文件，难度完全不同。清单拉不到时
-# 降级为只信 HTTPS 来源并明确告警（与 runtime-install.js 的降级策略一致）。
-#   verify_sha256 <archive> <fileName> <version> <mirror> <kind> [manifestFile]
-# 传入 manifestFile（offline deb 内嵌的清单）时离线校验，不访问网络。
+# 校验下载产物的 sha256：期望值取自同镜像的 SHASUMS256.txt。
+# 拿不到清单时降级为「仅信 HTTPS 来源」并明确告警（不阻断下载）。
 verify_sha256() {
-  local file="$1" name="$2" ver="$3" mirror="$4" kind="$5"
-  local manifest_file="${6:-}"
-  have sha256sum || { say "  ⚠ 无 sha256sum，跳过校验（仅信 HTTPS 来源）"; return 0; }
-  local expected actual manifest_src
-  if [ -n "$manifest_file" ] && [ -f "$manifest_file" ]; then
-    manifest_src="$manifest_file"
-    expected="$(grep -E "^[0-9a-f]{64}[[:space:]]+\*?$name\$" "$manifest_src" | awk '{print $1}')" || true
-  else
-    manifest_src="$RUNTIME_DIR/SHASUMS256.$kind.$ver.txt"
-    expected="$(fetch "$mirror/$ver/SHASUMS256.txt" "$manifest_src" \
-      && grep -E "^[0-9a-f]{64}[[:space:]]+\*?$name\$" "$manifest_src" \
-      | awk '{print $1}')" || true
-    rm -f "$manifest_src" 2>/dev/null
-  fi
-  if [ -z "$expected" ]; then
-    say "  ⚠ 未获得 $name 的校验值，跳过校验（仅信 HTTPS 来源）"
+  local file="$1" name="$2" mirror="$3" version="$4" manifest dest
+  have sha256sum || { info "无 sha256sum，跳过校验（仅信 HTTPS 来源）"; return 0; }
+  dest="$RUNTIME_DIR/SHASUMS256.$name.txt"
+  manifest="$(fetch "$mirror/$version/SHASUMS256.txt" "$dest" \
+    && grep -E "^[0-9a-f]{64}[[:space:]]+\\*?$name\$" "$dest" | awk '{print $1}')" || true
+  rm -f "$dest" 2>/dev/null || true
+  if [ -z "$manifest" ]; then
+    info "未获得 $name 的校验值，跳过校验（仅信 HTTPS 来源）"
     return 0
   fi
+  local actual
   actual="$(sha256sum "$file" | awk '{print $1}')"
-  if [ "$actual" = "$expected" ]; then
-    ok "sha256 校验通过"
-    return 0
-  fi
-  bad "sha256 校验失败：期望 $expected，实际 $actual"
+  if [ "$actual" = "$manifest" ]; then ok "sha256 校验通过：$name"; return 0; fi
+  bad "sha256 校验失败：$name（期望 $manifest，实际 $actual）"
   return 1
 }
 
-# 离线缓存解包：offline deb 自带 runtimes/ 目录（官方压缩包 + 内嵌清单）。
-# 命中就直接解包到 RUNTIME_DIR，跳过一切网络；文件不存在则返回 1 走在线下载。
-#   try_offline_unpack <kind: node|electron> <version> <fileName>
-try_offline_unpack() {
-  local kind="$1" ver="$2" file="$3"
-  local bundled="$SHELL_DIR/runtimes"
-  local src="$bundled/$file"
-  local manifest="$bundled/SHASUMS256.$kind.$ver.txt"
-  [ -f "$src" ] || return 1
-  say "发现离线内置运行时：$file（免下载）"
-  # 内嵌清单存在就校验；不存在（打包时拉取失败）则告警放行
-  if [ -f "$manifest" ]; then
-    verify_sha256 "$src" "$file" "$ver" "" "$kind" "$manifest" || {
-      bad "离线内置包校验失败——deb 可能损坏，改走在线下载"
-      return 1
-    }
-  else
-    say "  ⚠ 无内嵌清单，跳过校验"
-  fi
-  mkdir -p "$RUNTIME_DIR"
-  local target
-  if [ "$kind" = "node" ]; then
-    tar -xzf "$src" -C "$RUNTIME_DIR" || { bad "解压失败"; return 1; }
-    local arch arch_label
-    arch="$(uname -m)"; case "$arch" in x86_64) arch_label=x64 ;; aarch64) arch_label=arm64 ;; esac
-    target="$RUNTIME_DIR/node-${ver}-linux-${arch_label}/bin/node"
-    chmod +x "$target" 2>/dev/null
-  else
-    target="$RUNTIME_DIR/electron-${ver}"
-    mkdir -p "$target"
-    unzip -q -o "$src" -d "$target" || { bad "解压失败"; return 1; }
-    target="$target/electron"
-    chmod +x "$target" 2>/dev/null
-  fi
-  ok "离线内置运行时已就位：$target"
-  return 0
-}
-
-# uname -m → Node/Electron 官方压缩包的架构标签
+# uname -m → 官方压缩包架构标签。
 arch_label() {
-  local a; a="$(uname -m)"
-  case "$a" in x86_64) printf x64 ;; aarch64) printf arm64 ;; *) printf "$a" ;; esac
+  local a; a="$(uname -m 2>/dev/null || echo x86_64)"
+  case "$a" in x86_64) printf 'x64' ;; aarch64|arm64) printf 'arm64' ;; *) printf '%s' "$a" ;; esac
 }
 
-# 测速：从 url 拉一小段，返回速度（字节/秒）。失败返回 0。
-speed_of() {
-  local url="$1" bytes="${2:-262144}" out
-  if have curl; then
-    out=$(curl -sSL --connect-timeout 8 --max-time 15 -r "0-$((bytes-1))" -o /dev/null \
-          -w '%{speed_download}' "$url" 2>/dev/null) || out=0
-  elif have wget; then
-    # wget 没有直接的速度输出，用时间差估算
-    local t0 t1
-    t0=$(date +%s%N 2>/dev/null || echo 0)
-    wget -q --timeout=15 -O /dev/null "$url" 2>/dev/null || { echo 0; return; }
-    t1=$(date +%s%N 2>/dev/null || echo 0)
-    [ "$t1" -gt "$t0" ] && out=$(( bytes * 1000000000 / (t1 - t0) )) || out=0
-  else
-    out=0
-  fi
-  printf '%.0f' "${out:-0}" 2>/dev/null || printf '0'
-}
-
-# 在多个镜像里挑最快的。参数：测速用的样本 URL 前缀 + 文件名，候选镜像列表。
-# 输出选中的镜像（最多等 3 个候选，避免慢镜像拖太久）。
-pick_fastest() {
-  local version="$1" sample_file="$2"; shift 2
-  local best="" best_speed=0 m url sp
-  local tried=0
-  for m in "$@"; do
-    [ "$tried" -ge 3 ] && break
-    url="$m/$version/$sample_file"
-    sp=$(speed_of "$url")
-    tried=$((tried + 1))
-    info "测速 $m → $((sp / 1024)) KB/s" >&2
-    if [ "$sp" -gt "$best_speed" ]; then best_speed="$sp"; best="$m"; fi
-  done
-  printf '%s' "$best"
-}
-
-# ── 读取 config.json 里的某个 launcher 值（纯 shell，不依赖 node）────────
-# 用 grep/sed 抠 JSON 字符串值。配置由本项目生成，格式稳定，够用。
+# 读配置里的某个字符串值（纯 grep/sed，不依赖 node/jq）。
 config_value() {
   local key="$1" v=""
-  if [ -f "$USER_CONFIG" ]; then
-    v="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$USER_CONFIG" | head -1)"
-  fi
-  [ -z "$v" ] && [ -f "$CONFIG" ] && v="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$CONFIG" | head -1)"
+  [ -f "$USER_CONFIG" ] && v="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$USER_CONFIG" | head -1)"
+  [ -z "$v" ] && [ -f "$GLOBAL_CONFIG" ] && v="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$GLOBAL_CONFIG" | head -1)"
   printf '%s' "$v"
 }
 
-# ── 版本比较：a >= b（按 major.minor 比较，够用）────────────────────────
-version_ge() {
-  local a="$1" b="$2"
-  local am aj bm bj
-  am=$(printf '%s' "$a" | sed -n 's/^v\{0,1\}\([0-9]*\)\..*/\1/p')
-  aj=$(printf '%s' "$a" | sed -n 's/^v\{0,1\}[0-9]*\.\([0-9]*\).*/\1/p')
-  bm=$(printf '%s' "$b" | sed -n 's/^v\{0,1\}\([0-9]*\)\..*/\1/p')
-  bj=$(printf '%s' "$b" | sed -n 's/^v\{0,1\}[0-9]*\.\([0-9]*\).*/\1/p')
-  [ -z "$am" ] && am=0; [ -z "$aj" ] && aj=0
-  [ -z "$bm" ] && bm=0; [ -z "$bj" ] && bj=0
-  [ "$am" -gt "$bm" ] && return 0
-  [ "$am" -lt "$bm" ] && return 1
-  [ "$aj" -ge "$bj" ]
-}
-
-# ── 版本比较：a >= b（major.minor.patch 三段全比）────────────────────────
-# version_ge 只比到 minor（够用于「≥ 某个最低要求」），但拿它比两个具体版本号
-# 会出现 45.3.0 与 45.9.0 判成相等的情况。判断「装的是不是本壳要的那一版」
-# 需要精确到 patch，故另有一份。
+# 三段版本号比较：a >= b 。容忍前缀 v 与后缀（rc 等）。
 version_ge3() {
-  local a="$1" b="$2"
-  local am aj ap bm bj bp
-  am=$(printf '%s' "$a" | sed -n 's/^v\{0,1\}\([0-9]*\)\..*/\1/p')
-  aj=$(printf '%s' "$a" | sed -n 's/^v\{0,1\}[0-9]*\.\([0-9]*\)\..*/\1/p')
-  ap=$(printf '%s' "$a" | sed -n 's/^v\{0,1\}[0-9]*\.[0-9]*\.\([0-9]*\).*/\1/p')
-  bm=$(printf '%s' "$b" | sed -n 's/^v\{0,1\}\([0-9]*\)\..*/\1/p')
-  bj=$(printf '%s' "$b" | sed -n 's/^v\{0,1\}[0-9]*\.\([0-9]*\)\..*/\1/p')
-  bp=$(printf '%s' "$b" | sed -n 's/^v\{0,1\}[0-9]*\.[0-9]*\.\([0-9]*\).*/\1/p')
-  [ -z "$am" ] && am=0; [ -z "$aj" ] && aj=0; [ -z "$ap" ] && ap=0
-  [ -z "$bm" ] && bm=0; [ -z "$bj" ] && bj=0; [ -z "$bp" ] && bp=0
+  local a="$1" b="$2" av bv am an ap bm bn bp
+  av="$(printf '%s' "$a" | sed -n 's/^v\{0,1\}\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p')"
+  bv="$(printf '%s' "$b" | sed -n 's/^v\{0,1\}\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p')"
+  [ -n "$av" ] || av="0 0 0"
+  [ -n "$bv" ] || bv="0 0 0"
+  read -r am an ap <<<"$av"
+  read -r bm bn bp <<<"$bv"
+  : "${am:=0}"; : "${an:=0}"; : "${ap:=0}"
+  : "${bm:=0}"; : "${bn:=0}"; : "${bp:=0}"
   [ "$am" -gt "$bm" ] && return 0
   [ "$am" -lt "$bm" ] && return 1
-  [ "$aj" -gt "$bj" ] && return 0
-  [ "$aj" -lt "$bj" ] && return 1
+  [ "$an" -gt "$bn" ] && return 0
+  [ "$an" -lt "$bn" ] && return 1
   [ "$ap" -ge "$bp" ]
 }
 
-# ── 探测 Electron 版本 ─────────────────────────────────────────────────
-# 优先读发行包自带的 version 文件：纯文本读取、零进程开销，且不受环境变量
-# 污染。为什么不能只靠 `electron --version`：当 ELECTRON_RUN_AS_NODE=1 时
-# Electron 会以 Node 模式运行，--version 报出的是它内捆的 Node 版本
-# （实测 Electron 33.3.0 被报成 v20.18.1），于是被判「低于 v33 → 缺失」，
-# 白白触发一次约 180MB 的重复下载。而从 dsh 壳（本身是 Electron 应用）
-# 派生的进程恰好继承了这个变量，故必须兜住。
+# Electron 版本：优先读包内 version 文件（纯文本、零进程开销）。
+# 不能只信 `electron --version`：当 ELECTRON_RUN_AS_NODE=1 被上层 Electron
+# 继承时，它报的是内捆 Node 版本（实测 45.3.0 被报成 v22.x），会误判为缺失
+# 而白白触发一次约 180MB 的重复下载。故用 env -u 显式清掉该变量。
 electron_version() {
   local bin="$1" vf v=""
-  vf="$(dirname "$bin")/version"
-  if [ -f "$vf" ]; then
-    v="$(head -1 "$vf" 2>/dev/null)"
-    [ -n "$v" ] && { printf 'v%s' "${v#v}"; return 0; }
-  fi
-  v="$(env -u ELECTRON_RUN_AS_NODE "$bin" --version 2>/dev/null || echo '?')"
+  vf="${bin%/*}/version"
+  [ -f "$vf" ] && v="$(head -1 "$vf" 2>/dev/null || true)"
+  [ -z "$v" ] && v="$(env -u ELECTRON_RUN_AS_NODE "$bin" --version 2>/dev/null || true)"
+  case "$v" in v*) ;; *) [ -n "$v" ] && v="v$v" ;; esac
+  case "$v" in v*.*.*) ;; *) [ -n "$v" ] && v="$v.0" ;; esac
   printf '%s' "$v"
 }
 
-# ── 定位一个可执行文件 ─────────────────────────────────────────────────
-# 参数：配置里的值、命令名、若干候选绝对路径
+node_version() {
+  local bin="$1" v
+  v="$("$bin" --version 2>/dev/null || true)"
+  case "$v" in v*) ;; *) [ -n "$v" ] && v="v$v" ;; esac
+  case "$v" in v*.*.*) ;; *) [ -n "$v" ] && v="$v.0" ;; esac
+  printf '%s' "$v"
+}
+
+# 桌面壳可能发布一个名为 dsh 的 shim（exec electron 壳目录）。它与真内核
+# 同名且常排在 PATH 最前，拿它跑 plugin 命令等于再拉起一个壳。判据取
+# 「文件很小 + 含 electron」同时成立，避免误伤真内核的 bin.js。
+is_shell_shim() {
+  local f="${1:-}" size
+  [ -n "$f" ] && [ -f "$f" ] || return 1
+  size="$(wc -c <"$f" 2>/dev/null || echo 0)"
+  [ "${size:-0}" -lt 4096 ] || return 1
+  grep -q 'electron' "$f" 2>/dev/null
+}
+
+# 定位可执行文件：配置值 → PATH → 候选绝对路径。
 locate() {
   local configured="$1" name="$2"; shift 2
-  if [ -n "$configured" ] && [ -x "$configured" ]; then printf '%s' "$configured"; return 0; fi
-  if have "$name"; then command -v "$name"; return 0; fi
+  if [ -n "$configured" ] && [ -x "$configured" ] && ! is_shell_shim "$configured"; then
+    printf '%s' "$configured"; return 0
+  fi
+  if have "$name"; then
+    local p; p="$(command -v "$name" 2>/dev/null || true)"
+    if [ -n "$p" ] && ! is_shell_shim "$p"; then printf '%s' "$p"; return 0; fi
+  fi
   local c
   for c in "$@"; do
-    [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+    if [ -x "$c" ] && ! is_shell_shim "$c"; then printf '%s' "$c"; return 0; fi
   done
   return 1
 }
 
-# ── 检测 ───────────────────────────────────────────────────────────────
+# ── 检测结果 ────────────────────────────────────────────────────────────
 NODE_BIN=""; ELECTRON_BIN=""; DSH_BIN=""
 
+# 成功印记：三项都已就绪时记下绝对路径，下次启动零探测直接复用。
+load_marker() {
+  [ -f "$MARKER" ] || return 1
+  local e n d
+  e="$(sed -n 's/^electron=//p' "$MARKER" | head -1)"
+  n="$(sed -n 's/^node=//p' "$MARKER" | head -1)"
+  d="$(sed -n 's/^dsh=//p' "$MARKER" | head -1)"
+  [ -x "$e" ] && [ -x "$n" ] && [ -x "$d" ] || return 1
+  NODE_BIN="$n"; ELECTRON_BIN="$e"; DSH_BIN="$d"
+  return 0
+}
+
+save_marker() {
+  mkdir -p "$USER_HOME_DIR" 2>/dev/null || true
+  {
+    printf 'electron=%s\n' "$ELECTRON_BIN"
+    printf 'node=%s\n' "$NODE_BIN"
+    printf 'dsh=%s\n' "$DSH_BIN"
+  } >"$MARKER" 2>/dev/null || true
+}
+
 detect() {
-  local cfg_electron cfg_dsh cfg_nodebin
+  if load_marker; then
+    info "命中就绪印记：$MARKER"
+    return 0
+  fi
+  local cfg_electron cfg_dsh cfg_nodebin node_dir
   cfg_electron="$(config_value electron || true)"
   cfg_dsh="$(config_value systemDsh || true)"
   cfg_nodebin="$(config_value nodeBinDir || true)"
 
-  # 候选位置按「系统级 → 版本管理器 → 用户级 → 第三方包管理器 → 自举私有目录」铺开，
-  # 目的是尽量复用机器上已有的运行时，避免无谓下载。glob 未匹配时保持原样、[ -x ] 会跳过。
   NODE_BIN="$(locate "${cfg_nodebin:+$cfg_nodebin/node}" node \
     /usr/local/bin/node /usr/bin/node /usr/local/nodejs/bin/node \
     /usr/local/node/bin/node /snap/bin/node \
@@ -316,110 +327,75 @@ detect() {
     "${HOME}/.fnm/node-versions/"*/installation/bin/node \
     "${HOME}/.volta/bin/node" \
     "${HOME}/.asdf/installs/nodejs/"*/bin/node "${HOME}/.asdf/shims/node" \
-    "${HOME}/.nvs/"*/bin/node \
-    /usr/local/n/versions/node/"${NODE_WANT}"/bin/node \
-    /usr/local/n/versions/node/*/bin/node \
-    "${HOME}/.local/share/pnpm/node" "${HOME}/.yarn/bin/node" \
     "${HOME}/.local/bin/node" \
     "$RUNTIME_DIR"/node-*/bin/node || true)"
+
   ELECTRON_BIN="$(locate "$cfg_electron" electron \
     /usr/bin/electron /usr/local/bin/electron /usr/lib/electron/electron \
     /opt/electron/electron /opt/electron*/electron /opt/*/electron \
-    /opt/apps/*/files/bin/electron /snap/bin/electron \
-    /usr/share/electron/electron \
+    /opt/apps/*/files/bin/electron /snap/bin/electron /usr/share/electron/electron \
     "${HOME}/.local/bin/electron" "${HOME}/.local/share/electron/"*/electron \
-    "${HOME}/.cache/electron/"*/electron \
     "${HOME}/.nvm/versions/node/"*/lib/node_modules/electron/dist/electron \
-    "${HOME}/.dsh-desktop/runtime/"electron-*/electron \
     "$RUNTIME_DIR"/electron-*/electron || true)"
-  # 自举目录里可能同时躺着好几版（升级前 v33.3.0，升级后 v45.3.0）。glob 按
-  # 字典序展开，旧版排在前面；挑版本号最大的那个，否则 locate 会把旧版选走，
-  # 明明已经装好新版却仍被判「待升级」而下一次 180MB。
+  # 私有目录可能同时躺着多版：挑版本号最大的，别让字典序靠前的旧版被选中。
   if [ -n "$ELECTRON_BIN" ]; then
     local e_best="" e_ver="" ec ev
-    for ec in "$RUNTIME_DIR"/electron-*/electron "${HOME}/.dsh-desktop/runtime/"electron-*/electron; do
+    for ec in "$RUNTIME_DIR"/electron-*/electron; do
       [ -x "$ec" ] || continue
       ev="$(electron_version "$ec")"
-      if [ -z "$e_best" ] || version_ge3 "$ev" "$e_ver"; then
-        e_best="$ec"; e_ver="$ev"
-      fi
+      if [ -z "$e_best" ] || version_ge3 "$ev" "$e_ver"; then e_best="$ec"; e_ver="$ev"; fi
     done
-    # 只有当自举目录里的版本比当前选中的更新时才替换
     if [ -n "$e_best" ] && version_ge3 "$e_ver" "$(electron_version "$ELECTRON_BIN")"; then
       ELECTRON_BIN="$e_best"
     fi
   fi
-  # dsh 优先在「Node 所在的 bin 目录」里找：npm install -g 一定装到那个目录，
-  # 这是最常见的情况（真机实测 dsh 就在 ~/.nvm/versions/node/*/bin/dsh）。
-  local node_dir=""
-  [ -n "$NODE_BIN" ] && node_dir="$(dirname "$NODE_BIN")"
+
+  # dsh 优先在 Node 同目录找：npm -g 装完就在那儿。
+  node_dir=""
+  [ -n "$NODE_BIN" ] && node_dir="${NODE_BIN%/*}"
   DSH_BIN="$(locate "$cfg_dsh" dsh \
     ${node_dir:+"$node_dir/dsh"} \
+    "$RUNTIME_DIR/npm-global/bin/dsh" \
     /usr/local/bin/dsh /usr/bin/dsh /usr/local/nodejs/bin/dsh \
-    /opt/nodejs/bin/dsh /opt/node/bin/dsh /opt/*/bin/dsh \
-    /snap/bin/dsh \
-    "${HOME}/.local/bin/dsh" "${HOME}/.yarn/bin/dsh" \
-    "${HOME}/.local/share/pnpm/dsh" \
+    /opt/nodejs/bin/dsh /opt/node/bin/dsh /opt/*/bin/dsh /snap/bin/dsh \
+    "${HOME}/.local/bin/dsh" "${HOME}/.local/share/pnpm/dsh" \
     "${HOME}/.nvm/versions/node/"*/bin/dsh \
-    "${HOME}/.volta/bin/dsh" \
-    "${HOME}/.asdf/shims/dsh" || true)"
+    "${HOME}/.volta/bin/dsh" "${HOME}/.asdf/shims/dsh" || true)"
 
-  # 已装 dsh 但不在 PATH？再用常见全局 node_modules 目录探一次（覆盖 pnpm/yarn/版本管理器等）。
-  if [ -z "$DSH_BIN" ] && [ -n "$NODE_BIN" ]; then
-    local candidate node_dir2
-    node_dir2="$(dirname "$NODE_BIN")"
+  # 已装但只找到入口脚本（lib/bin.js）也要认。
+  if [ -z "$DSH_BIN" ]; then
+    local candidate
     for candidate in \
-      "${node_dir2%/bin}"/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
+      "$RUNTIME_DIR/npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+      ${node_dir:+"${node_dir%/bin}/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"} \
       /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
-      /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
-      "${HOME}/.nvm/versions/node/"*/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
-      "${HOME}/.local/share/pnpm/global/"*/node_modules/@deepseek-ai/dsh/lib/bin.js \
-      "${HOME}/.config/yarn/global/node_modules/@deepseek-ai/dsh/lib/bin.js"; do
+      /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js; do
       [ -f "$candidate" ] && { DSH_BIN="$candidate"; break; }
     done
   fi
 }
 
 report() {
-  say "运行时检测："
+  log "运行时检测："
   if [ -n "$NODE_BIN" ]; then
-    local v; v="$("$NODE_BIN" --version 2>/dev/null || echo '?')"
-    if version_ge3 "$v" "v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH}"; then
-      ok "Node      $v   $NODE_BIN"
-    else
-      bad "Node      $v   $NODE_BIN  (需要 ≥ v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH})"
-      NODE_BIN=""
-    fi
+    local v; v="$(node_version "$NODE_BIN")"
+    if version_ge3 "$v" "$NODE_MIN"; then ok "Node      $v   $NODE_BIN"
+    else bad "Node      $v   $NODE_BIN  (需要 ≥ $NODE_MIN)"; NODE_BIN=""; fi
   else
-    bad "Node      未找到  (需要 ≥ v${NODE_MIN_MAJOR}.${NODE_MIN_MINOR}.${NODE_MIN_PATCH})"
+    bad "Node      未找到  (需要 ≥ $NODE_MIN)"
   fi
 
   if [ -n "$ELECTRON_BIN" ]; then
     local v; v="$(electron_version "$ELECTRON_BIN")"
-    if version_ge "$v" "v${ELECTRON_MIN_MAJOR}.0"; then
-      # 能跑，但版本比本壳要装的那一版旧：能跑≠该用。用户拿到的是「本壳按
-      # v45 验证过」的那份，而不是碰巧还留在机器上的旧版，所以判为待升级。
-      if version_ge3 "$v" "$ELECTRON_WANT"; then
-        ok "Electron  $v   $ELECTRON_BIN"
-      else
-        info "Electron  $v   $ELECTRON_BIN  (本壳按 $ELECTRON_WANT 验证，可升级)"
-        ELECTRON_BIN=""
-        ELECTRON_OUTDATED=1
-      fi
-    else
-      bad "Electron  $v   $ELECTRON_BIN  (需要 ≥ v${ELECTRON_MIN_MAJOR})"
-      ELECTRON_BIN=""
-    fi
+    if version_ge3 "$v" "$ELECTRON_MIN"; then ok "Electron  $v   $ELECTRON_BIN"
+    else bad "Electron  $v   $ELECTRON_BIN  (需要 ≥ $ELECTRON_MIN)"; ELECTRON_BIN=""; fi
   else
-    bad "Electron  未找到  (需要 ≥ v${ELECTRON_MIN_MAJOR})"
+    bad "Electron  未找到  (需要 ≥ $ELECTRON_MIN)"
   fi
 
-  if [ -n "$DSH_BIN" ]; then
-    ok "dsh 内核   $DSH_BIN"
-  else
-    bad "dsh 内核   未找到  (需要能运行的任意版本)"
-  fi
-  say ""
+  if [ -n "$DSH_BIN" ]; then ok "dsh 内核   $DSH_BIN"
+  else bad "dsh 内核   未找到  (需要能运行的任意版本)"; fi
+  log ""
 }
 
 missing() {
@@ -430,316 +406,429 @@ missing() {
   printf '%s' "${m# }"
 }
 
-# 待升级 ≠ 缺失：机器上有一个能跑的旧版本，只是不是本壳验证过的那一版。
-# 两者都触发同一条安装路径，但给人的说法要不一样——说「缺失」会让人以为
-# 从没装过，去翻安装包；说「可升级」才指得对方向。
-missing_label() {
-  if [ "${ELECTRON_OUTDATED:-0}" = "1" ]; then
-    printf 'Electron 可升级到 %s' "$ELECTRON_WANT"
-  else
-    printf '缺失：%s' "$(missing)"
-  fi
-}
-# ── 安装 ───────────────────────────────────────────────────────────────
+# ── 安装：Node ──────────────────────────────────────────────────────────
 install_node() {
-  say "下载 Node ${NODE_WANT}"
-  say "国内镜像优先"
-  # offline deb 内嵌了压缩包：直接解包，零网络
-  if try_offline_unpack node "$NODE_WANT" "node-${NODE_WANT}-linux-$(arch_label).tar.gz"; then
-    NODE_BIN="$(locate "$RUNTIME_DIR"/node-${NODE_WANT}-linux-*/bin/node || true)"
-    [ -n "$NODE_BIN" ] && return 0
-  fi
-  mkdir -p "$RUNTIME_DIR"
-  local arch file url dest mirror
-  arch="$(uname -m)"
-  case "$arch" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
+  log "下载 Node $NODE_WANT（国内镜像优先）…"
+  mkdir -p "$RUNTIME_DIR" || return 1
+  local arch file dest mirror url ok_mirror=""
+  arch="$(arch_label)"
   file="node-${NODE_WANT}-linux-${arch}.tar.gz"
   dest="$RUNTIME_DIR/$file"
-
-  # 先测速挑最快的镜像（多备几个地址，避免死磕最慢的那个）
-  say "  正在测速选择最快的镜像…"
-  local fastest=""
-  fastest="$(pick_fastest "$NODE_WANT" "$file" "${NODE_MIRRORS[@]}")"
-  local ordered=()
-  if [ -n "$fastest" ]; then
-    # 让测速胜出的镜像排在最前，其余按原顺序兜底
-    for m in "${NODE_MIRRORS[@]}"; do
-      [ "$m" = "$fastest" ] && ordered=("$m" "${ordered[@]}") || ordered+=("$m")
-    done
-  else
-    ordered=("${NODE_MIRRORS[@]}")
-  fi
-
-  for mirror in "${ordered[@]}"; do
+  for mirror in "${NODE_MIRRORS[@]}"; do
     url="$mirror/$NODE_WANT/$file"
     info "$url"
-    if fetch "$url" "$dest" && verify_sha256 "$dest" "$file" "$NODE_WANT" "$mirror" node; then break; fi
-    bad "该镜像失败或校验未过，换下一个"
-    dest=""
+    rm -f "$dest" 2>/dev/null || true
+    if fetch "$url" "$dest" "Node $NODE_WANT" && verify_sha256 "$dest" "$file" "$mirror" "$NODE_WANT"; then
+      ok_mirror="$mirror"; break
+    fi
+    bad "该镜像失败或校验未过，换备用源"
   done
-  [ -n "$dest" ] && [ -f "$dest" ] || { bad "所有镜像都下载失败"; return 1; }
+  [ -n "$ok_mirror" ] && [ -f "$dest" ] || { bad "所有 Node 镜像均下载失败"; return 1; }
 
-  if have tar; then
-    tar -xzf "$dest" -C "$RUNTIME_DIR" || { bad "解压失败"; return 1; }
-    rm -f "$dest"
-    NODE_BIN="$RUNTIME_DIR/node-${NODE_WANT}-linux-${arch}/bin/node"
-    chmod +x "$NODE_BIN" 2>/dev/null
-    ok "Node 已装到 $NODE_BIN"
-    return 0
+  if ! have tar; then bad "缺少 tar，无法解压"; return 1; fi
+  tar -xzf "$dest" -C "$RUNTIME_DIR" || { bad "Node 解压失败"; return 1; }
+  rm -f "$dest" 2>/dev/null || true
+  NODE_BIN="$RUNTIME_DIR/node-${NODE_WANT}-linux-${arch}/bin/node"
+  chmod +x "$NODE_BIN" 2>/dev/null || true
+  local v; v="$(node_version "$NODE_BIN")"
+  if ! version_ge3 "$v" "$NODE_MIN"; then
+    bad "下载到的 Node 版本不达标：$v（需要 ≥ $NODE_MIN）"; return 1
   fi
-  bad "缺少 tar，无法解压"
-  return 1
+  ok "Node 已就位：$v  $NODE_BIN"
+  return 0
 }
 
+# ── 安装：Electron ──────────────────────────────────────────────────────
 install_electron() {
-  say "下载 Electron ${ELECTRON_WANT}"
-  say "国内镜像优先，约 180MB，请耐心等待"
-  # offline deb 内嵌了压缩包：直接解包，零网络
-  if try_offline_unpack electron "$ELECTRON_WANT" "electron-${ELECTRON_WANT}-linux-$(arch_label).zip"; then
-    ELECTRON_BIN="$(locate "$RUNTIME_DIR"/electron-${ELECTRON_WANT}/electron || true)"
-    [ -n "$ELECTRON_BIN" ] && return 0
-  fi
-  mkdir -p "$RUNTIME_DIR"
-  local arch file url dest mirror
-  arch="$(uname -m)"
-  case "$arch" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
+  log "下载 Electron $ELECTRON_WANT（约 180MB，国内镜像优先）…"
+  if ! have unzip; then bad "缺少 unzip，无法解压 Electron（请 apt install unzip）"; return 1; fi
+  mkdir -p "$RUNTIME_DIR" || return 1
+  local arch file dest mirror url ok_mirror=""
+  arch="$(arch_label)"
   file="electron-${ELECTRON_WANT}-linux-${arch}.zip"
   dest="$RUNTIME_DIR/$file"
-
-  say "  正在测速选择最快的镜像…"
-  local fastest=""
-  fastest="$(pick_fastest "$ELECTRON_WANT" "$file" "${ELECTRON_MIRRORS[@]}")"
-  local ordered=()
-  if [ -n "$fastest" ]; then
-    for m in "${ELECTRON_MIRRORS[@]}"; do
-      [ "$m" = "$fastest" ] && ordered=("$m" "${ordered[@]}") || ordered+=("$m")
-    done
-  else
-    ordered=("${ELECTRON_MIRRORS[@]}")
-  fi
-
-  for mirror in "${ordered[@]}"; do
+  for mirror in "${ELECTRON_MIRRORS[@]}"; do
     url="$mirror/$ELECTRON_WANT/$file"
     info "$url"
-    if fetch "$url" "$dest" && verify_sha256 "$dest" "$file" "$ELECTRON_WANT" "$mirror" electron; then break; fi
-    bad "该镜像失败或校验未过，换下一个"
-    dest=""
+    rm -f "$dest" 2>/dev/null || true
+    if fetch "$url" "$dest" "Electron $ELECTRON_WANT" && verify_sha256 "$dest" "$file" "$mirror" "$ELECTRON_WANT"; then
+      ok_mirror="$mirror"; break
+    fi
+    bad "该镜像失败或校验未过，换备用源"
   done
-  [ -n "$dest" ] && [ -f "$dest" ] || { bad "所有镜像都下载失败"; return 1; }
+  [ -n "$ok_mirror" ] && [ -f "$dest" ] || { bad "所有 Electron 镜像均下载失败"; return 1; }
 
   local target="$RUNTIME_DIR/electron-${ELECTRON_WANT}"
-  if have unzip; then
-    mkdir -p "$target"
-    unzip -q -o "$dest" -d "$target" || { bad "解压失败"; return 1; }
-    rm -f "$dest"
-    ELECTRON_BIN="$target/electron"
-    chmod +x "$ELECTRON_BIN" 2>/dev/null
-    ok "Electron 已装到 $ELECTRON_BIN"
-    return 0
+  mkdir -p "$target" || return 1
+  unzip -q -o "$dest" -d "$target" || { bad "Electron 解压失败"; return 1; }
+  rm -f "$dest" 2>/dev/null || true
+  ELECTRON_BIN="$target/electron"
+  chmod +x "$ELECTRON_BIN" 2>/dev/null || true
+  local v; v="$(electron_version "$ELECTRON_BIN")"
+  if ! version_ge3 "$v" "$ELECTRON_MIN"; then
+    bad "下载到的 Electron 版本不达标：$v（需要 ≥ $ELECTRON_MIN）"; return 1
   fi
-  bad "缺少 unzip，无法解压"
-  return 1
+  ok "Electron 已就位：$v  $ELECTRON_BIN"
+  return 0
 }
 
-# ── 让自举下来的 Node 排在 PATH 最前 ───────────────────────────────────
-# Node 官方压缩包里的 bin/npm、bin/dsh 都是 JS 脚本，首行 #!/usr/bin/env node：
-# 它们按 PATH 找解释器，而不是用「旁边那个 node」。bootstrap 以前只算出 NODE_BIN
-# 的绝对路径就 exec npm，PATH 一直没动，于是两类机器必坏：
-#   · PATH 上没有 node（纯净系统）→ /usr/bin/env: 'node': No such file or directory
-#   · PATH 上是 apt 装的旧 node（UOS / Debian 10 自带 nodejs 10.24）→ Node 24 的
-#     npm 11 被 Node 10 启动，立刻失败（npm 11 的 engines 要求 Node ≥ 20）
-# 两者都表现为「npm 安装失败」，且错误曾被 2>&1 吞掉 —— 这就是 Gitee IKSSLI
-# （UOS 1070 arm64）报的问题。把自举 Node 的目录前置是最小且确定的修法：它同时
-# 修好 npm / dsh / pnpm 三个靠 shebang 启动的工具，并随 export 传给子脚本。
+# 让自举下来的 Node 排在 PATH 最前：npm / dsh / pnpm 的首行都是
+# #!/usr/bin/env node，靠 PATH 找解释器。PATH 上若有旧 node（UOS 自带 10.x），
+# Node 24 的 npm 11 会被旧解释器启动而立刻失败。
+# 注意：NODE_BIN 可能是 ~/.local/bin/node 这样的软链，必须解析到真实路径，
+# 否则会把 ~/.local/bin（里面可能有断链的 npm）顶到 PATH 首位。
 use_node_bin_on_path() {
   [ -n "$NODE_BIN" ] || return 0
-  local node_dir
-  node_dir="$(dirname "$NODE_BIN")"
-  # 判据是「排在最前」而不是「在不在」：Node 目录若已在 PATH 里但排在旧 node
-  # 后面（比如用户自己的 ~/bin 在 /usr/bin 之后），那种情况同样会踩坑。
-  if [ "${PATH%%:*}" != "$node_dir" ]; then
-    PATH="$node_dir:$PATH"
-  fi
+  local real_node node_dir
+  real_node="$(readlink -f "$NODE_BIN" 2>/dev/null || printf '%s' "$NODE_BIN")"
+  node_dir="${real_node%/*}"
+  if [ "${PATH%%:*}" != "$node_dir" ]; then PATH="$node_dir:$PATH"; fi
   export PATH
-  # install-plugins.sh 的 PATH 自救把它当第一优先目录（见其 ensure_node_bin_on_path）。
   DSH_NODE_BIN="$node_dir"; export DSH_NODE_BIN
 }
 
-install_dsh() {
-  say "安装 dsh 内核（npm 国内源）…"
-  [ -n "$NODE_BIN" ] || { bad "需要先有 Node"; return 1; }
-  use_node_bin_on_path
-
-  local node_dir npm_bin log rc
-  node_dir="$(dirname "$NODE_BIN")"
+# 选出「安装 dsh 要用的 npm」，回显绝对路径；失败返回 1。
+#
+# 道理很简单：dsh 是 npm 包（@deepseek-ai/dsh），它和 npm 都靠
+# `#!/usr/bin/env node` 启动。若 node 是本脚本自动下载的（落在 $RUNTIME_DIR），
+# 就必须用「这个 node 同目录自带的 npm」来装最新版 dsh——既保证 npm 跑在
+# 达标版本的 node 上（内核需 ≥22.24），也保证装出的 dsh 运行时能复用它。
+# 自动下载的 node 若缺自带 npm，说明 node 安装不完整：此时绝不退化到系统
+# npm（它可能绑定系统的旧 node，装出来的 dsh 直接跑不起来），而是直接失败。
+# 系统自带 node（不在 $RUNTIME_DIR）则允许退到 PATH 里的 npm。
+select_npm_bin() {
+  local node_bin="${1:-$NODE_BIN}" runtime="${2:-$RUNTIME_DIR}"
+  [ -n "$node_bin" ] || return 1
+  # 解析 node 真实路径：NODE_BIN 可能是 ~/.local/bin/node 软链，其同目录的
+  # npm 往往是断链；真实 runtime/bin 下才有配套的 npm。
+  local real_node node_dir npm_bin
+  real_node="$(readlink -f "$node_bin" 2>/dev/null || printf '%s' "$node_bin")"
+  node_dir="${real_node%/*}"
   npm_bin="$node_dir/npm"
-  if [ ! -x "$npm_bin" ]; then
-    # 官方 Node 一定带 npm；走到这里说明拿到的是裁剪过的 Node。退回系统 npm 可以，
-    # 但它同样由 #!/usr/bin/env node 启动，得靠上面已前置的 PATH 才跑得动。
-    if have npm; then
-      npm_bin="$(command -v npm)"
-      info "Node 旁没有 npm，改用 PATH 里的：$npm_bin"
-    else
-      bad "找不到 npm（Node 目录与 PATH 里都没有）"
-      return 1
-    fi
-  fi
-
-  # 输出不再丢弃：issue 里只有「npm 安装失败」一句话，排查只能靠猜。日志落在
-  # 用户自己的 runtime 目录（不写 /tmp），失败时回显尾部。
-  mkdir -p "$RUNTIME_DIR"
-  log="$RUNTIME_DIR/npm-install-dsh.log"
-  : >"$log"
-
-  # 先自检：npm 能跑起来再谈装包。跑不起来时把「是谁在启动它」说清楚，
-  # 别再把一句「安装失败」丢给用户。
-  if ! "$npm_bin" --version >>"$log" 2>&1; then
-    bad "npm 无法运行：$npm_bin"
-    say "  当前 PATH 首位：${PATH%%:*}"
-    say "  npm 的首行是 #!/usr/bin/env node，它会按 PATH 找 node。"
-    say "  自检输出：$log"
-    say "  可先执行 export PATH=\"$node_dir:\$PATH\" 再重试本脚本。"
-    return 1
-  fi
-  info "日志：$log"
-
-  "$npm_bin" install --global --registry "$NPM_REGISTRY" @deepseek-ai/dsh@latest >>"$log" 2>&1
-  rc=$?
-  if [ "$rc" -eq 0 ]; then
-    ok "dsh 已通过 npm 安装（日志：$log）"
-    # 立刻补上检测结果，让后面的 writeback 一次就把 systemDsh 写对，
-    # 而不是等下一次 start-shell.sh 再回填。
-    if [ -x "$node_dir/dsh" ]; then
-      DSH_BIN="$node_dir/dsh"
-      DSH_KERNEL_BIN="$DSH_BIN"; export DSH_KERNEL_BIN
-    fi
-    return 0
-  fi
-
-  bad "npm 安装失败（退出码 $rc）"
-  say "  完整日志：$log"
-  say "  最后 15 行："
-  tail -n 15 "$log" 2>/dev/null | sed 's/^/    /'
-  say ""
-  say "  常见原因："
-  say "    · 网络/镜像不可达：换网络后重试，镜像地址 ${NPM_REGISTRY}"
-  say "    · 启动 npm 的 Node 不对：本脚本已把 $node_dir 放到 PATH 最前，仍有问题请贴上面日志"
-  say "    · 权限不足：$RUNTIME_DIR 应归当前用户所有"
+  if [ -x "$npm_bin" ]; then printf '%s' "$npm_bin"; return 0; fi
+  case "$real_node" in
+    "$runtime"/*) return 1 ;;   # 自动下载的 node 缺 npm = 安装不完整，不 fallback
+  esac
+  npm_bin="$(command -v npm 2>/dev/null || true)"
+  [ -n "$npm_bin" ] && { printf '%s' "$npm_bin"; return 0; }
   return 1
 }
 
-# ── 把解析出的路径写回「用户覆盖份」而非全局份 ─────────────────────────
-# 全局 /opt/.../config.json 保持只读（root 才写得动、且多用户会互相覆盖），
-# 所以自举检测到的路径写进每个用户自己的 ~/.config/dsh-desktop/config.json。
-# 改动前备份；用 sed 做定点替换，保留文件里的注释字段。
-writeback() {
-  mkdir -p "$USER_CONFIG_DIR"
-  # 临时文件统一在此声明，if/else 两个分支都必须赋值，否则 set -u 下
-  # 首次安装（用户份尚不存在、走 else 分支）会报「tmp：未绑定的变量」。
-  local tmp="$USER_CONFIG.tmp.$$"
-  # 底子：用户份已有则继承，否则从全局份复制（保留全局份的所有字段与注释）。
-  if [ -f "$USER_CONFIG" ]; then
-    cp -n "$USER_CONFIG" "$USER_CONFIG.bak-bootstrap" 2>/dev/null || true
-    cp "$USER_CONFIG" "$tmp"
+# ── 安装：dsh 内核（系统内核模式下不会走到这里）────────────────────────
+# 固定装到 $RUNTIME_DIR/npm-global，绝不写系统目录、不需要 root。
+# 入口为 $RUNTIME_DIR/npm-global/bin/dsh，src/runtime-detect.js 的
+# kernelBinFromDsh() 第一条候选正好能从它推到 lib/bin.js。
+install_dsh() {
+  log "安装 dsh 内核（npm 国内源，装到用户私有目录）…"
+  [ -n "$NODE_BIN" ] || { bad "需要先有 Node"; return 1; }
+  use_node_bin_on_path
+
+  local prefix="$RUNTIME_DIR/npm-global" npm_bin logf rc
+  mkdir -p "$prefix" || return 1
+  # 必须用「自动下载的 node 自带的 npm」装最新版 dsh，绝不退化到系统 npm。
+  npm_bin="$(select_npm_bin "$NODE_BIN" "$RUNTIME_DIR")" || {
+    bad "无法定位与 Node 配套的 npm（node=$NODE_BIN）；自动下载的 Node 应自带 npm，请检查其安装是否完整"
+    return 1
+  }
+  ok "用 Node 配套的 npm 安装 dsh：$npm_bin"
+
+  logf="$RUNTIME_DIR/npm-install-dsh.log"
+  : >"$logf" 2>/dev/null || true
+  if ! "$npm_bin" --version >>"$logf" 2>&1; then
+    bad "npm 无法运行（PATH 首位：${PATH%%:*}）；详见 $logf"
+    return 1
+  fi
+  info "npm 安装日志：$logf"
+  # 实时转发 npm 输出：tty 下能看到 npm 自己的进度条；非 tty 也按行进日志。
+  # npm 依赖下载可能几十秒到几分钟，必须让用户看到"在动"而不是干等。
+  local started; started="$(date +%s)"
+  info "正在安装 @deepseek-ai/dsh@latest（下载依赖中，可能几十秒）…"
+  "$npm_bin" install --global --prefix "$prefix" --registry "$NPM_REGISTRY" \
+    --progress=true @deepseek-ai/dsh@latest 2>&1 | tee -a "$logf" >&2
+  rc=${PIPESTATUS[0]}
+  info "dsh 安装命令结束，用时 $(( $(date '+%s') - started )) 秒"
+  if [ "$rc" -ne 0 ]; then
+    bad "npm 安装 dsh 失败（退出码 $rc），最后 15 行："
+    tail -n 15 "$logf" 2>/dev/null | sed 's/^/    | /' >>"$LOG_FILE" 2>/dev/null || true
+    [ "$VERBOSE" -eq 1 ] && tail -n 15 "$logf" 2>/dev/null | sed 's/^/    | /'
+    return 1
+  fi
+  if [ -x "$prefix/bin/dsh" ]; then DSH_BIN="$prefix/bin/dsh"
+  elif [ -f "$prefix/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" ]; then
+    DSH_BIN="$prefix/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
   else
-    cp "$CONFIG" "$tmp" 2>/dev/null || { bad "找不到 $CONFIG"; return 1; }
+    bad "npm 报成功但找不到 dsh 入口"; return 1
+  fi
+  ok "dsh 已装到 $DSH_BIN"
+  return 0
+}
+
+# ── 写回用户覆盖份配置 ─────────────────────────────────────────────────
+# 把自动下载的运行时命令软链到 ~/.local/bin，让系统里其它程序也能用上
+# node/npm/npx/pnpm/pnpx/corepack/dsh。要点：
+#   - 只链「指向本壳 runtime」的目标；已存在同名命令但不是本壳软链的不碰；
+#   - 每条写入 manifest，卸载时据此精确删除（见 postrm）；
+#   - 幂等：重复调用只会刷新本壳建的软链，不乱动用户文件。
+link_runtime_to_local_bin() {
+  mkdir -p "$LOCAL_BIN" 2>/dev/null || { bad "无法创建 $LOCAL_BIN"; return 1; }
+
+  local node_bin="${NODE_BIN:-}"
+  [ -n "$node_bin" ] && [ -x "$node_bin" ] || node_bin="$(ls -d "$RUNTIME_DIR"/node-*/bin/node 2>/dev/null | sort -V | tail -1)"
+  [ -n "$node_bin" ] || { info "未找到自动下载的 node，跳过软链。"; return 0; }
+  # 解析到真实 node 目录：若 node_bin 是 ~/.local/bin/node 软链，其同目录的
+  # npm/dsh 可能是断链，绝不能拿它们当建链源。
+  local real_node node_dir
+  real_node="$(readlink -f "$node_bin" 2>/dev/null || printf '%s' "$node_bin")"
+  node_dir="${real_node%/*}"
+
+  # 收集 (链接名 -> 目标) 对。dsh 优先用 npm 全局装的入口，其次 node 同目录的。
+  local pairs=""
+  local name target
+  for name in node npm npx pnpm pnpx corepack; do
+    target="$node_dir/$name"
+    [ -e "$target" ] && pairs="$pairs $name:$target"
+  done
+  local dsh_target=""
+  for dsh_target in \
+    "$RUNTIME_DIR/npm-global/bin/dsh" \
+    "$RUNTIME_DIR/npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+    "$node_dir/dsh"; do
+    [ -e "$dsh_target" ] && break
+  done
+  if [ -n "$dsh_target" ] && [ -e "$dsh_target" ]; then
+    pairs="$pairs dsh:$dsh_target"
   fi
 
+  local tmp="${LINKS_MANIFEST}.tmp" made=0
+  : >"$tmp" 2>/dev/null || true
+  for pair in $pairs; do
+    name="${pair%%:*}"; target="${pair#*:}"
+    # 建链目标统一解析成真实绝对路径，避免复制相对软链（如 npm 的
+    # ../lib/node_modules/npm/bin/npm-cli.js）到 ~/.local/bin 后变断链。
+    local real_target; real_target="$(readlink -f "$target" 2>/dev/null || printf '%s' "$target")"
+    target="$real_target"
+    local link="$LOCAL_BIN/$name"
+    if [ -L "$link" ]; then
+      # 软链：断链一律重建；指向本壳 runtime 的重建；指向别处的有效软链保留。
+      if [ -e "$link" ]; then
+        local cur; cur="$(readlink -f "$link" 2>/dev/null || true)"
+        case "$cur" in
+          "$RUNTIME_DIR"/*) : ;;
+          *) info "跳过 $name：$LOCAL_BIN/$name 指向 $cur（非本壳创建）。"; continue ;;
+        esac
+      fi
+    elif [ -e "$link" ]; then
+      info "跳过 $name：$LOCAL_BIN/$name 已存在真实文件（非本壳创建）。"; continue
+    fi
+    ln -sfn "$target" "$link" 2>/dev/null || { bad "软链失败：$link -> $target"; continue; }
+    printf '%s\t%s\n' "$name" "$target" >>"$tmp"
+    made=$((made + 1))
+  done
+  mv "$tmp" "$LINKS_MANIFEST" 2>/dev/null || true
+  ok "已把 $made 个运行时命令软链到 $LOCAL_BIN（记录于 $LINKS_MANIFEST）"
+  return 0
+}
+
+# ── 写回用户覆盖份配置 ─────────────────────────────────────────────────
+# 底子：用户份已有则继承，否则复制全局份（保留全部字段与 _comment 说明）。
+# 改动前备份为 config.json.bak-bootstrap（cp -n：首次备份不被后续覆盖）。
+writeback() {
+  mkdir -p "$USER_CONFIG_DIR" || return 1
+  local tmp="$USER_CONFIG_DIR/.config.json.bootstrap.$$"
+  if [ -f "$USER_CONFIG" ]; then
+    cp -n "$USER_CONFIG" "$USER_CONFIG.bak-bootstrap" 2>/dev/null || true
+    cp "$USER_CONFIG" "$tmp" || return 1
+  else
+    cp "$GLOBAL_CONFIG" "$tmp" 2>/dev/null || { bad "找不到全局配置：$GLOBAL_CONFIG"; return 1; }
+  fi
+
+  # sed 定点替换，保留格式与注释字段；若用户份是「只含少量键的片段」导致
+  # 键不存在，则在有 Node 时用 Node 做一次规范插入（仍不依赖 jq）。
   set_kv() {
-    local key="$1" value="$2"
-    local escaped; escaped=$(printf '%s' "$value" | sed 's/[&/\\]/\\&/g')
-    sed -i "s|\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"${key}\": \"${escaped}\"|" "$tmp"
+    local key="$1" value="$2" esc
+    esc="$(printf '%s' "$value" | sed 's/[&/\\]/\\&/g')"
+    if grep -q "\"${key}\"" "$tmp" 2>/dev/null; then
+      sed -i "s|\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"${key}\": \"${esc}\"|" "$tmp"
+    elif [ -n "$NODE_BIN" ]; then
+      "$NODE_BIN" -e '
+        const fs = require("fs")
+        const [file, key, value] = process.argv.slice(1)
+        const cfg = JSON.parse(fs.readFileSync(file, "utf8"))
+        cfg.launcher = cfg.launcher || {}
+        cfg.launcher[key] = value
+        fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n")
+      ' "$tmp" "$key" "$value" 2>>"$LOG_FILE"
+    else
+      info "配置缺少键 $key，且无可用 Node 插入，已跳过"
+    fi
   }
 
   [ -n "$ELECTRON_BIN" ] && set_kv electron "$ELECTRON_BIN"
-  [ -n "$NODE_BIN" ] && set_kv nodeBinDir "$(dirname "$NODE_BIN")"
+  [ -n "$NODE_BIN" ] && set_kv nodeBinDir "${NODE_BIN%/*}"
   if [ -n "$DSH_BIN" ]; then
     case "$DSH_BIN" in
-      */bin.js) : ;;  # 已经是脚本路径，直接用
-      *) DSH_BIN="$(command -v "$DSH_BIN" 2>/dev/null || echo "$DSH_BIN")" ;;
+      */bin.js) : ;;
+      *) DSH_BIN="$(command -v "$DSH_BIN" 2>/dev/null || printf '%s' "$DSH_BIN")" ;;
     esac
     set_kv systemDsh "$DSH_BIN"
   fi
-
-  mv "$tmp" "$USER_CONFIG"
-  ok "已写回用户配置（备份：$USER_CONFIG.bak-bootstrap）"
+  mv "$tmp" "$USER_CONFIG" || { bad "写回配置失败"; return 1; }
+  ok "已写回用户配置：$USER_CONFIG（备份：$USER_CONFIG.bak-bootstrap）"
+  return 0
 }
 
 # ── 主流程 ─────────────────────────────────────────────────────────────
 cmd="${1:-check}"
+case "$cmd" in
+  --postinst)
+    VERBOSE=0
+    LOG_FILE="$USER_HOME_DIR/bootstrap-postinst.log"
+    : >"$LOG_FILE" 2>/dev/null || true
+    if [ "${DSH_NO_POSTINST_DOWNLOAD:-}" = "1" ]; then
+      log "DSH_NO_POSTINST_DOWNLOAD=1，跳过后台预下载。"
+      exit 0
+    fi
+    cmd="install"
+    ;;
+esac
 
-detect
+# 在可见终端里跑 install：桌面启动器双击时没有终端，下载进度只能进日志，
+# 用户看到的就是「卡住」。这里在真的需要下载时弹一个系统终端窗口，让
+# 进度条、百分比、npm 输出都在窗口里可见。复用需求文档既定的终端降级链。
+# 只包装「确实需要下载」的情形；运行时已就绪时零弹窗、零等待。
+visible_install() {
+  detect
+  if [ -z "$(missing)" ]; then
+    ok "全部就绪，无需下载（无需打开下载窗口）。"
+    return 0
+  fi
+
+  # 有图形显示才弹窗；SSH / 无 DISPLAY / 强制关闭时退化为前台 install。
+  if [ "${DSH_NO_VISIBLE_TERMINAL:-}" = "1" ] \
+     || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+    info "无图形显示或已禁用可见终端，前台下载（进度见日志：$LOG_FILE）。"
+    bash "$SCRIPT_PATH" install
+    return $?
+  fi
+
+  local term="" t
+  for t in deepin-terminal x-terminal-emulator gnome-terminal konsole xfce4-terminal; do
+    if command -v "$t" >/dev/null 2>&1; then term="$t"; break; fi
+  done
+  if [ -z "$term" ]; then
+    info "未找到可用终端模拟器，前台下载（进度见日志：$LOG_FILE）。"
+    bash "$SCRIPT_PATH" install
+    return $?
+  fi
+
+  # 完成标记：终端里 install 结束后写它，外层据此判断下载完成并继续启动。
+  local done="$RUNTIME_DIR/.visible-install.done"
+  rm -f "$done" 2>/dev/null || true
+  local inner="bash '$SCRIPT_PATH' install; rc=\$?; printf '%s' \"\$rc\" >'$done'; exit \$rc"
+  info "在 $term 中打开下载窗口（进度在终端里可见）…"
+  case "$term" in
+    # deepin-terminal 不认 GNOME 的 `-- cmd` 形式，用它自己的 -C/--run-script；
+    # --keep-open 让命令跑完后窗口留着，进度和结果用户都看得见。
+    deepin-terminal) "$term" -C "$inner" --keep-open >/dev/null 2>&1 & ;;
+    konsole)         "$term" -e bash -lc "$inner" >/dev/null 2>&1 & ;;
+    xfce4-terminal)  "$term" -e "bash -lc '$inner'" >/dev/null 2>&1 & ;;
+    # x-terminal-emulator 在 Deepin 上常是 deepin-terminal 的别名，同样按 -C 传；
+    # 若其背后是 gnome-terminal，-C 不被识别，故先探测其真实身份。
+    x-terminal-emulator)
+      local xte_target; xte_target="$(readlink -f "$(command -v x-terminal-emulator)" 2>/dev/null || true)"
+      case "$xte_target" in
+        *deepin*) "$term" -C "$inner" --keep-open >/dev/null 2>&1 & ;;
+        *)        "$term" -- bash -lc "$inner" >/dev/null 2>&1 & ;;
+      esac
+      ;;
+    *)               "$term" -- bash -lc "$inner" >/dev/null 2>&1 & ;;
+  esac
+
+  # 轮询标记，最多等 15 分钟（Electron 180MB 慢网留足余量）。
+  local waited=0 rc=0
+  while [ "$waited" -lt 900 ] && [ ! -f "$done" ]; do
+    sleep 2
+    waited=$((waited + 2))
+  done
+  if [ -f "$done" ]; then
+    rc="$(cat "$done" 2>/dev/null || printf 0)"
+    rm -f "$done" 2>/dev/null || true
+    return "$rc"
+  fi
+  bad "下载窗口在 ${waited}s 内未返回完成标记，继续启动以避免永久卡住；进度见 $LOG_FILE"
+  return 1
+}
 
 case "$cmd" in
+  visible-install)
+    # 静默模式（无 stderr tty），进度写日志；窗口里另起的子 bash 是 tty，显示实时进度。
+    visible_install
+    exit $?
+    ;;
   check)
+    detect
     report
     m="$(missing)"
-    if [ -z "$m" ]; then
-      say "全部就绪。"
-      exit 0
-    fi
-    say "$(missing_label)"
-    say ""
-    say "执行以下命令自动下载（国内源优先）："
-    say "  bash $SCRIPT_DIR/bootstrap.sh install"
+    if [ -z "$m" ]; then ok "全部就绪。"; exit 0; fi
+    bad "缺失：$m"
+    info "补齐命令：bash $SCRIPT_DIR/bootstrap.sh install"
     exit 1
     ;;
-  install)
+
+  install|run)
+    detect
     report
     m="$(missing)"
     if [ -z "$m" ]; then
-      say "全部就绪，无需下载。"
+      ok "全部就绪，无需下载。"
+      # 印记丢失但运行时还在时，顺手补一次写回，保证配置与探测一致。
+      if [ ! -f "$MARKER" ]; then writeback || true; save_marker; fi
+      # 老版本升级上来时运行时已就绪但还没有软链/manifest，这里补建。
+      if [ ! -f "$LINKS_MANIFEST" ]; then link_runtime_to_local_bin || true; fi
+      if [ "$cmd" = "run" ]; then exec "$NODE_BIN" "$SHELL_DIR/tools/launch.js"; fi
       exit 0
     fi
 
-    # 互斥：deb 的 postinst 会在装完后以登录用户身份后台跑一次本脚本，用户
-    # 也可能同时双击启动器。两者若并发下载，会争抢同一个 runtime 目录里的
-    # .partial 文件（先写完的一方 rename 后，另一方还在追加 → 产物损坏）。
-    # mkdir 是原子的，拿不到锁就说明已有实例在装——直接退出即可，对方装完
-    # 就是我们要的结果。
-    lock="$RUNTIME_DIR/.bootstrap-install.lock"
-    mkdir -p "$RUNTIME_DIR" 2>/dev/null
-    if ! mkdir "$lock" 2>/dev/null; then
-      say "已有安装进程在下载运行时（锁：$lock），本次跳过。"
+    mkdir -p "$RUNTIME_DIR" 2>/dev/null || true
+    # mkdir 原子互斥：postinst 后台任务与用户双击启动器可能同时进来，
+    # 拿不到锁说明对方已在装，直接退出即可，避免争抢 .partial 产物。
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      info "已有安装进程在下载（锁：$LOCK_DIR），本次跳过。"
       exit 0
     fi
-    trap 'rmdir "$lock" 2>/dev/null || true' EXIT INT TERM
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
 
     require_basics || exit 1
-    say "$(missing_label) —— 开始下载"
-    say ""
+    bad "开始补齐缺失项：$m"
     failed=0
-    case "$m" in *electron*) install_electron || failed=1 ;; esac
     case "$m" in *node*)     install_node     || failed=1 ;; esac
-    # dsh 依赖 Node，所以放在 Node 之后就绪后再试
+    case "$m" in *electron*) install_electron || failed=1 ;; esac
+    # dsh 依赖 Node，故放在 Node 就绪之后再试。
     case "$m" in *dsh*)      install_dsh      || failed=1 ;; esac
-    say ""
-    if [ "$failed" -eq 0 ]; then
-      writeback
-      say ""
-      say "完成。重新运行 start-shell.sh 即可启动。"
-      # 运行时就绪后顺手装默认插件（dsh 已可用）；失败只告警不阻塞。
-      # 用 || true 兜底：脚本 set -u 下任何异常都不能影响「安装成功」的结论。
-      bash "$SHELL_DIR/tools/install-plugins.sh" || true
-    else
-      bad "有项目未能安装，请检查网络后重试"
+
+    log ""
+    if [ "$failed" -ne 0 ]; then
+      bad "有项目未能就绪，请检查网络后重试：bash $SCRIPT_DIR/bootstrap.sh install"
       exit 1
     fi
-    ;;
-  run)
+    detect
     report
-    m="$(missing)"
-    if [ -n "$m" ]; then
-      say "$(missing_label)，先自动安装…"
-      say ""
-      bash "$SCRIPT_DIR/bootstrap.sh" install || exit 1
-      detect
+    writeback || { bad "配置写回失败"; exit 1; }
+    save_marker
+    link_runtime_to_local_bin || info "软链到 ~/.local/bin 未完全成功，不影响壳启动。"
+    ok "运行时自举完成。日志：$LOG_FILE"
+
+    # 运行时就绪后顺手补默认插件（dsh 已可用）；失败只告警不阻塞。
+    if [ -f "$SCRIPT_DIR/install-plugins.sh" ]; then
+      bash "$SCRIPT_DIR/install-plugins.sh" || info "插件补装未完全成功，不影响壳启动。"
     fi
-    say "启动壳…"
-    exec bash "$SHELL_DIR/start-shell.sh"
+
+    if [ "$cmd" = "run" ]; then exec "$NODE_BIN" "$SHELL_DIR/tools/launch.js"; fi
+    exit 0
     ;;
+
   *)
-    say "用法：bootstrap.sh [check|install|run]"
+    printf '用法：bootstrap.sh [check|install|run|visible-install|--postinst]\n' >&2
     exit 2
     ;;
 esac

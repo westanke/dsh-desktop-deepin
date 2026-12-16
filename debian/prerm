@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# 卸载 / 升级前调用：清掉启动链接，并收掉本包派发的后台预热进程。
+#
+# 为什么还要收进程：postinst 派发的 bootstrap / install-plugins 后台任务
+# 不属于 dpkg 事务，卸载时不会自动终止。它们若还在跑，会继续写
+# ~/.dsh-desktop/runtime，与随后的重装撞车；bootstrap 的互斥锁若残留，
+# 新装的 postinst 会误判「已有安装进程」而直接跳过。
+#
+# 铁律：maintainer script 在事务内，必须秒级返回；全程不 set -e，恒 exit 0。
+# 注意：这里只清「启动链接」和「瞬时锁」，绝不删 ~/.dsh-desktop 里的用户数据。
+set -uo pipefail
+
+LINK="/usr/bin/dsh-deepin-shell"
+# 只删指向本包的符号链接，不误删用户自己放的同名可执行文件。
+if [ -L "$LINK" ]; then
+  target="$(readlink "$LINK" 2>/dev/null || true)"
+  case "$target" in
+    /opt/dsh-deepin-shell/*) rm -f "$LINK" 2>/dev/null || true ;;
+    *) printf '（保留非本包的 %s）\n' "$LINK" ;;
+  esac
+fi
+
+# 停止后台预热（pkill 很快，procps 缺失时静默跳过）。
+if command -v pkill >/dev/null 2>&1; then
+  pkill -f '/opt/dsh-deepin-shell/tools/bootstrap.sh' 2>/dev/null || true
+  pkill -f '/opt/dsh-deepin-shell/tools/install-plugins.sh' 2>/dev/null || true
+fi
+
+# 只清瞬时互斥锁（目录），不是用户数据。
+for home in /home/*; do
+  lock="$home/.dsh-desktop/runtime/.bootstrap-install.lock"
+  [ -d "$lock" ] && rmdir "$lock" 2>/dev/null || true
+done
+
+exit 0

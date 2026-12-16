@@ -1,275 +1,260 @@
 #!/usr/bin/env bash
-# 默认插件安装：随运行时自举一并装好，开箱即用。
+# 默认插件补齐：首次启动与每次 deb 升级后，把四个社区插件装齐。
 #
 # 用法：
-#   bash tools/install-plugins.sh            # 检测 + 补装缺失的
-#   bash tools/install-plugins.sh force      # 无视已装，强制全部重装
+#   bash tools/install-plugins.sh            补装缺失的（幂等）
+#   bash tools/install-plugins.sh check      只查询不安装：有缺失打印包名并 exit 1
+#   bash tools/install-plugins.sh force      无视已装状态，全部重装
 #
 # 设计：
-# - 幂等：用 `dsh plugin list` 查重，已装的跳过（force 除外）
-# - 静默降级：某个插件装失败只告警，不阻塞其余插件与启动流程
-# - 只在有 dsh 时工作：dsh 是内核命令，没有它本脚本直接退出（bootstrap 时序保证）
-
+#   - 调用内核 plugin 管理器：dsh plugin --profile <profile> add <包名>
+#     （--profile 必须跟在 plugin 后面；写成 `dsh --profile web plugin ...` 是错的）
+#   - `dsh plugin add` 底层是 pnpm，不认 --registry，故用 npm_config_registry
+#     环境变量把国内源传下去（实测传 --registry 会报 unknown option）
+#   - 标记文件 ~/.dsh-desktop/.plugins-ok 记录「本壳版本下插件已齐」；
+#     版本取自壳 package.json，升级后版本变化 → 重新查漏补缺
+#   - 已装的不覆盖版本；单个插件失败只告警，脚本永远 exit 0，不阻断启动
+#
+# 环境变量：
+#   DSH_PLUGIN_PROFILE / DSH_PROFILE   覆盖 kernel profile（默认读 config.json，兜底 web）
+#   DSH_BIN                            显式指定内核可执行文件
+#   DSH_PLUGIN_DRYRUN=1                只打印将执行的安装命令，不真正安装
+#
 set -uo pipefail
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 SCRIPT_DIR="${SCRIPT_PATH%/*}"
 [ "$SCRIPT_DIR" = "$SCRIPT_PATH" ] && SCRIPT_DIR="."
 SHELL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-FORCE="${1:-}"
+MODE="${1:-}"
 NPM_REGISTRY="https://registry.npmmirror.com"
+MARKER="${HOME}/.dsh-desktop/.plugins-ok"
+LOG_FILE="${HOME}/.dsh-desktop/plugins.log"
+mkdir -p "${HOME}/.dsh-desktop" 2>/dev/null || true
+: >"$LOG_FILE" 2>/dev/null || true
 
 say()  { printf '%s\n' "$*"; }
-ok()   { printf '  ✅ %s\n' "$*"; }
-bad()  { printf '  ❌ %s\n' "$*"; }
-info() { printf '  · %s\n' "$*"; }
+ok()   { printf '  [OK]   %s\n' "$*"; }
+bad()  { printf '  [FAIL] %s\n' "$*"; }
+info() { printf '  ·      %s\n' "$*"; }
+log()  { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null || true; }
+have() { command -v "$1" >/dev/null 2>&1; }
 
-# ── PATH 自救 + 内核真伪判据 ──────────────────────────────────────────
-# 桌面壳会把「启动壳自己」的命令发布成 ~/.local/bin/dsh（见 src/cli-command.js），
-# 那是一个百来字节的 sh shim：exec '<electron>' '<壳目录>/src' --profile web。
-# 它与真内核同名，而 ~/.local/bin 常排在 PATH 最前 —— 于是 `command -v dsh`
-# 命中的是壳自己，拿它去跑 `plugin list` 等于让壳再拉起一个壳。
-# 判据取「文件很小 + 出现 electron」同时成立：只按关键词筛会误伤真内核
-# （/usr/local/nodejs/bin/dsh 指向的 bin.js 里同样出现 electron 字样）。
-is_desktop_shell_shim() {
-  local f="${1:-}" size
-  [ -n "$f" ] || return 1
-  [ -f "$f" ] || return 1
-  size="$(wc -c <"$f" 2>/dev/null || echo 0)"
-  [ "${size:-0}" -lt 4096 ] || return 1
-  grep -q 'electron' "$f" 2>/dev/null
+# 注意：check 模式的 stdout 会被调用方 $(...) 捕获，只能输出缺失包名；
+# 因此所有过程信息在 check 模式下都走 stderr，或只在非 check 模式打印。
+emit() { [ "$MODE" = "check" ] || say "$@"; }
+emit_ok() { [ "$MODE" = "check" ] || ok "$@"; }
+emit_bad() { [ "$MODE" = "check" ] || bad "$@"; }
+emit_info() { [ "$MODE" = "check" ] || info "$@"; }
+
+# ── profile ─────────────────────────────────────────────────────────────
+cfg_value() {
+  local key="$1" v=""
+  [ -f "$USER_CONFIG_FILE" ] && v="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$USER_CONFIG_FILE" | head -1)"
+  [ -z "$v" ] && [ -f "$SHELL_DIR/config.json" ] && v="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$SHELL_DIR/config.json" | head -1)"
+  printf '%s' "$v"
 }
+USER_CONFIG_FILE="${HOME}/.config/dsh-deepin-shell/config.json"
 
-# PATH 自救。本脚本有三个调用入口，PATH 一个比一个贫瘠：
-#   1) postinst 经 runuser 后台预热 —— root 的 PATH，没有用户级目录；
-#   2) start-shell.sh 在 GUI 会话里调用 —— 会话 PATH，常常没有 node 的 bin 目录；
-#   3) 用户手动跑 —— 终端 PATH，通常正常。
-# 前两种下 command -v pnpm/npm/corepack 会一起落空，报「没有 pnpm，且自动
-# 安装失败」。故在探测任何东西之前先补 PATH。只**追加**在末尾，不抢用户已有
-# 命令的优先级；~/.local/bin 故意不补 —— 那里躺着桌面壳 shim，补进来只会让
-# `command -v dsh` 继续误中它。
+PROFILE="${DSH_PLUGIN_PROFILE:-${DSH_PROFILE:-}}"
+[ -n "$PROFILE" ] || PROFILE="$(cfg_value profile)"
+[ -n "$PROFILE" ] || PROFILE="web"
+
+# ── PATH 自救 ───────────────────────────────────────────────────────────
+# postinst 经 runuser 调用时 PATH 很精简，node/npm/pnpm/corepack 会一起落空。
+# 只追加到末尾，不抢用户已有命令的优先级；故意不补 ~/.local/bin（那里可能
+# 躺着与真内核同名的桌面壳 shim）。
 ensure_node_bin_on_path() {
   local d
-  for d in "${DSH_NODE_BIN:-}" /usr/local/nodejs/bin /usr/local/bin /usr/bin \
-           /usr/local/node/bin /opt/nodejs/bin /opt/node/bin /snap/bin \
-           "${HOME}/.local/share/pnpm"; do
+  for d in "${DSH_NODE_BIN:-}" "${HOME}/.dsh-desktop/runtime/node-"*/bin \
+           /usr/local/bin /usr/bin /usr/local/nodejs/bin /usr/local/node/bin \
+           /opt/nodejs/bin /opt/node/bin /snap/bin "${HOME}/.local/share/pnpm"; do
     [ -n "$d" ] || continue
     { [ -x "$d/node" ] || [ -x "$d/pnpm" ] || [ -x "$d/npm" ]; } || continue
-    case ":$PATH:" in
-      *":$d:"*) ;;
-      *) PATH="$PATH:$d" ;;
-    esac
+    case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
   done
   export PATH
 }
 ensure_node_bin_on_path
 
-# ── 找 dsh 可执行文件 ─────────────────────────────────────────────────
-# 优先级遵循「以 start-shell.sh 探测到的为准」：
-#   1) $DSH_KERNEL_BIN —— start-shell.sh 已解析并校验过的内核，最权威。
-#      真机曾出现两处不一致：本脚本打印「使用内核: /home/wangke/.local/bin/dsh」
-#      而 start-shell.sh 打印「dsh : /usr/local/nodejs/bin/dsh」，就是漏了这条传递。
-#   2) PATH 里的 dsh —— 必须验真，跳过桌面壳 shim；
-#   3) 常见安装位（补上 /opt 与版本管理器，与 start-shell.sh 的名单对齐）。
+# ── 找真内核（跳过同名桌面壳 shim）─────────────────────────────────────
+is_shell_shim() {
+  local f="${1:-}" size
+  [ -n "$f" ] && [ -f "$f" ] || return 1
+  size="$(wc -c <"$f" 2>/dev/null || echo 0)"
+  [ "${size:-0}" -lt 4096 ] || return 1
+  grep -q 'electron' "$f" 2>/dev/null
+}
+
+DSH_BIN_ENV="${DSH_BIN:-}"
 DSH_BIN=""
-for c in "${DSH_KERNEL_BIN:-}" "$(command -v dsh 2>/dev/null)" \
+for c in "$DSH_BIN_ENV" "$(command -v dsh 2>/dev/null || true)" \
+         "$(cfg_value systemDsh)" \
+         "${HOME}/.dsh-desktop/runtime/npm-global/bin/dsh" \
+         "${HOME}/.dsh-desktop/runtime/npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+         "${HOME}/.dsh-desktop/runtime/node-"*/bin/dsh \
+         "${HOME}/.dsh-desktop/runtime/node-"*/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
          /usr/local/bin/dsh /usr/bin/dsh /usr/local/nodejs/bin/dsh \
-         /usr/local/node/bin/dsh /opt/nodejs/bin/dsh /opt/node/bin/dsh \
+         /opt/nodejs/bin/dsh /opt/node/bin/dsh \
          "${HOME}/.nvm/versions/node/"*/bin/dsh \
          "${HOME}/.volta/bin/dsh" "${HOME}/.asdf/shims/dsh" \
-         "${HOME}/.local/share/pnpm/dsh" \
-         "${HOME}/.config/dsh-desktop/bin-shims/dsh"; do
-  [ -n "$c" ] && [ -x "$c" ] && ! is_desktop_shell_shim "$c" && { DSH_BIN="$c"; break; }
+         "${HOME}/.local/share/pnpm/dsh"; do
+  [ -n "$c" ] || continue
+  if [ -x "$c" ] || [ -f "$c" ]; then
+    if ! is_shell_shim "$c"; then DSH_BIN="$c"; break; fi
+  fi
 done
+
 if [ -z "$DSH_BIN" ]; then
-  say "未找到 dsh，跳过默认插件安装（内核装好后会再触发）。"
+  # 没有内核：check 视为「未知，不打扰」；安装模式也静默退出（bootstrap 装完会再触发）。
+  emit_info "未找到 dsh 内核，跳过默认插件补齐（内核就绪后会再触发）。"
   exit 0
 fi
-# 注意：「使用内核」这行不能在 check 模式打印——check 的 stdout 只允许是
-# 缺失包名（start-shell.sh 会 $(...) 捕获它）。故留到 check 分支之后再打。
+
+# ── 标记文件快路径 ─────────────────────────────────────────────────────
+# 正常启动且标记版本与当前壳版本一致 → 零开销返回，不必每次拉起 pnpm 查 list。
+# 首次启动 / 升级（版本变化）/ force 才进入下面的查漏补缺。
+CURRENT_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+  "$SHELL_DIR/package.json" 2>/dev/null | head -1)"
+MARKER_VERSION=""
+[ -f "$MARKER" ] && MARKER_VERSION="$(head -1 "$MARKER" 2>/dev/null || true)"
+
+if [ "$MODE" != "force" ] && [ "$MODE" != "check" ] \
+   && [ -n "$CURRENT_VERSION" ] && [ "$MARKER_VERSION" = "$CURRENT_VERSION" ]; then
+  emit_info "标记版本 $MARKER_VERSION 与当前一致，插件已齐，跳过检查。"
+  exit 0
+fi
+
+# ── 默认插件清单（npm 真实包名）─────────────────────────────────────────
+# @xmanrui/dsh-im 是 scoped 包；dshmarket 无连字符，别写成 dsh-market。
+PLUGINS=("@xmanrui/dsh-im" dsh-remote-bridge dsh-armory dshmarket)
+
+# 已装清单：一次查询，循环里查子串（含 scoped 包去掉 scope 的短名）。
+LIST_OUT="$("$DSH_BIN" plugin --profile "$PROFILE" list 2>/dev/null || true)"
+installed() {
+  local pkg="$1" short="${1##*/}"
+  printf '%s' "$LIST_OUT" | grep -q "$pkg" && return 0
+  printf '%s' "$LIST_OUT" | grep -q "$short" && return 0
+  return 1
+}
+
+if [ "$MODE" = "check" ]; then
+  miss=""
+  for pkg in "${PLUGINS[@]}"; do installed "$pkg" || miss="$miss $pkg"; done
+  if [ -n "$miss" ]; then printf '%s\n' "${miss# }"; exit 1; fi
+  exit 0
+fi
 
 # ── 确保 pnpm 可用 ─────────────────────────────────────────────────────
-# dsh 的 plugin 子命令底层调用 pnpm；PATH 上没有 pnpm 时 dsh 会直接报
-#   dsh: pnpm was not found; install pnpm and make it available on PATH.
-# 真机实测（arm64 + nvm 装的 Node）就是踩在这里：nvm 的 node 不带 pnpm，
-# 于是四个插件全失败。这里按「复用已有 → corepack 启用 → 用户级安装」的
-# 顺序保证 pnpm 可用，并把它的目录加进 PATH（dsh 靠 PATH 找 pnpm）。
+# 顺序：PATH 已有 → 与 dsh/node 同目录 → corepack 启用（显式走国内镜像）→
+# npm 用户级安装（--prefix ~/.local，不碰系统目录、不需要 root）。
 PNPM_BIN=""
 ensure_pnpm() {
   local p ndir npm_bin corepack_bin
-  # 1) PATH 里已有（最常见：系统级 node 环境自带）
   p="$(command -v pnpm 2>/dev/null || true)"
-  if [ -n "$p" ]; then PNPM_BIN="$p"; info "pnpm: $p"; return 0; fi
+  if [ -n "$p" ]; then PNPM_BIN="$p"; emit_info "pnpm: $p"; return 0; fi
 
-  # 2) 与 dsh（即 node）同目录，以及几个常见位置——命中即复用，零下载。
-  #    同目录这条最关键：/usr/local/nodejs/bin/dsh 与 pnpm 是邻居，只要
-  #    DSH_BIN 选对了真内核，即使 PATH 里什么都没有也能就地复用 pnpm。
-  ndir="$(dirname "$DSH_BIN")"
-  for p in "$ndir/pnpm" /usr/local/nodejs/bin/pnpm /usr/local/bin/pnpm /usr/bin/pnpm \
-           /usr/local/node/bin/pnpm /opt/nodejs/bin/pnpm /opt/node/bin/pnpm \
-           "${HOME}/.local/bin/pnpm" "${HOME}/.local/share/pnpm/pnpm"; do
+  ndir="${DSH_BIN%/*}"
+  for p in "$ndir/pnpm" "${HOME}/.dsh-desktop/runtime/node-"*/bin/pnpm \
+           /usr/local/nodejs/bin/pnpm /usr/local/bin/pnpm /usr/bin/pnpm \
+           /opt/nodejs/bin/pnpm /opt/node/bin/pnpm "${HOME}/.local/share/pnpm/pnpm"; do
     if [ -x "$p" ]; then
-      export PATH="$(dirname "$p"):$PATH"
-      PNPM_BIN="$p"; info "pnpm: $p（已加入 PATH）"; return 0
+      export PATH="$(dirname "$p"):$PATH"; PNPM_BIN="$p"
+      emit_info "pnpm: $p（已加入 PATH）"; return 0
     fi
   done
 
-  # 3) corepack（Node ≥16.9 自带）——能就地启用 pnpm，不必手动安装。
-  # 注意：postinst 经 runuser 调用时 PATH 是精简的，`command -v corepack`
-  # 可能找不到，故同样回退查与 dsh 同目录（nvm 场景 corepack 就在那儿）。
   corepack_bin="$(command -v corepack 2>/dev/null || true)"
   if [ -z "$corepack_bin" ] && [ -x "$ndir/corepack" ]; then corepack_bin="$ndir/corepack"; fi
   if [ -n "$corepack_bin" ]; then
-    info "未找到 pnpm，尝试用 Node 自带的 corepack 启用…"
-    # corepack 下载 pnpm 时只认 COREPACK_NPM_REGISTRY（不认 npm_config_registry），
-    # 必须显式指向国内镜像，否则走 registry.npmjs.org——真机实测「非常慢」。
-    # 且 enable 只建 shim，真正的下载发生在「首次调用 pnpm」时，所以这里
-    # export 让后续所有 pnpm 调用（含 dsh plugin）都走镜像。
+    emit_info "未找到 pnpm，尝试用 corepack 启用（国内镜像）…"
+    # corepack 只认 COREPACK_NPM_REGISTRY，不认 npm_config_registry。
     export COREPACK_NPM_REGISTRY="$NPM_REGISTRY"
-    if [ "${DSH_PLUGIN_DRYRUN:-}" = "1" ]; then
-      info "[dryrun] COREPACK_NPM_REGISTRY=$NPM_REGISTRY $corepack_bin enable pnpm"
-    else
-      "$corepack_bin" enable pnpm >/dev/null 2>&1 || true
-    fi
-    # corepack 的 shim 落在 node bin 目录；PATH 未必含它，故两处都查。
+    [ "${DSH_PLUGIN_DRYRUN:-}" = "1" ] || "$corepack_bin" enable pnpm >/dev/null 2>&1 || true
     p="$(command -v pnpm 2>/dev/null || true)"
-    if [ -z "$p" ] && [ -x "$ndir/pnpm" ]; then
-      export PATH="$ndir:$PATH"; p="$ndir/pnpm"
-    fi
+    [ -z "$p" ] && [ -x "$ndir/pnpm" ] && { export PATH="$ndir:$PATH"; p="$ndir/pnpm"; }
     if [ -n "$p" ]; then
-      # 预热：把 corepack 首次下载 pnpm 的耗时显式暴露出来并给出预期，
-      # 免得用户以为卡死（真机反馈「这块非常慢」正是这里）。
-      info "首次启用需下载 pnpm（走国内镜像，通常 10~30 秒，请稍候）…"
-      if [ "${DSH_PLUGIN_DRYRUN:-}" = "1" ]; then
-        info "[dryrun] $p --version（预热 corepack 下载）"
-      else
-        "$p" --version >/dev/null 2>&1 || true
-      fi
-      PNPM_BIN="$p"; ok "pnpm 已就绪: $p"; return 0
+      emit_info "首次启用需下载 pnpm（国内镜像，通常 10~30 秒）…"
+      [ "${DSH_PLUGIN_DRYRUN:-}" = "1" ] || "$p" --version >/dev/null 2>&1 || true
+      PNPM_BIN="$p"; emit_ok "pnpm 已就绪：$p"; return 0
     fi
   fi
 
-  # 4) 兜底：npm 装到用户目录（--prefix ~/.local，不需要 root、不碰系统目录）
   npm_bin="$(command -v npm 2>/dev/null || true)"
-  if [ -z "$npm_bin" ] && [ -x "$ndir/npm" ]; then npm_bin="$ndir/npm"; fi
+  [ -z "$npm_bin" ] && [ -x "$ndir/npm" ] && npm_bin="$ndir/npm"
   if [ -n "$npm_bin" ] && [ -x "$npm_bin" ]; then
-    info "未找到 pnpm，改为用户级安装（~/.local，无需 root）…"
-    if [ "${DSH_PLUGIN_DRYRUN:-}" = "1" ]; then
-      info "[dryrun] $npm_bin install -g --prefix $HOME/.local pnpm --registry=$NPM_REGISTRY"
-    else
-      "$npm_bin" install -g --prefix "$HOME/.local" pnpm \
-        --registry="$NPM_REGISTRY" >/dev/null 2>&1 || true
+    emit_info "改为用户级安装 pnpm（~/.local，无需 root）…"
+    if [ "${DSH_PLUGIN_DRYRUN:-}" != "1" ]; then
+      "$npm_bin" install -g --prefix "$HOME/.local" pnpm --registry="$NPM_REGISTRY" >/dev/null 2>&1 || true
     fi
-    if [ -x "${HOME}/.local/bin/pnpm" ]; then
-      export PATH="${HOME}/.local/bin:$PATH"
-      PNPM_BIN="${HOME}/.local/bin/pnpm"; ok "pnpm 已装到 $PNPM_BIN"; return 0
+    if [ -x "$HOME/.local/bin/pnpm" ]; then
+      export PATH="$HOME/.local/bin:$PATH"; PNPM_BIN="$HOME/.local/bin/pnpm"
+      emit_ok "pnpm 已装到 $PNPM_BIN"; return 0
     fi
   fi
   return 1
 }
 
-# 注意：ensure_pnpm 的「调用」放在下面清单/查重定义之后——check 模式是纯查询，
-# 不该因为缺 pnpm 就触发下载（启动时每次调用必须是零副作用、快速返回）。
+# ── 安装模式 ───────────────────────────────────────────────────────────
+emit_info "使用内核：$DSH_BIN"
+emit_info "profile：$PROFILE"
 
-# ── 默认插件清单（npm 真实包名）──────────────────────────────────────────
-# 注意：dsh-market 在 npm 上的包名是无连字符的 dshmarket；
-# dsh-im 的 npm 包名是 scoped 的 @xmanrui/dsh-im。
-# dsh-remote-bridge 自 0.2.18 起取代 dsh-pocket-relay：两者都做远程访问，
-# 但前者是本项目自研并持续维护的那一个（用户侧已计划卸载 pocket-relay）。
-# dsh-armory 取代 dsh-mcp-panel：MCP 面板只是它的一部分，它还统一管理
-# 技能、专家和插件；旧用户机器上的 dsh-mcp-panel 不再补装，也不主动卸载。
-# 安装命令：dsh plugin --profile web add <包名>（--profile 是必填全局选项）。
-PLUGINS=("@xmanrui/dsh-im" dsh-remote-bridge dsh-armory dshmarket)
-
-# 已装清单（一次查询，循环里查子串）。
-# 语序实测：`dsh plugin --profile web ...` 正确（--profile 跟在 plugin 后）；
-# `dsh --profile web plugin ...` 是错误语序——会被解析成主服务参数。
-LIST_OUT="$("$DSH_BIN" plugin --profile web list 2>/dev/null || true)"
-
-installed() {
-  local pkg="$1"
-  printf '%s' "$LIST_OUT" | grep -q "$pkg"
-}
-
-# ── check 模式：只查询、不安装、零副作用 ─────────────────────────────────
-# 用法：bash install-plugins.sh check
-#   全部已装 → 无输出、exit 0
-#   有缺失   → 打印缺失包名（空格分隔）、exit 1
-# start-shell.sh 启动时用它决定「是否需要弹终端补装」，因此这里绝不能
-# 触发任何下载（不能调 ensure_pnpm）。dsh 缺失时视为未知，返回 0 不打扰。
-if [ "$FORCE" = "check" ]; then
-  [ -n "$DSH_BIN" ] || exit 0
-  miss=""
-  for pkg in "${PLUGINS[@]}"; do
-    installed "$pkg" || miss="$miss $pkg"
-  done
-  if [ -n "$miss" ]; then
-    printf '%s\n' "${miss# }"
-    exit 1
-  fi
+if ! ensure_pnpm; then
+  emit_bad "没有 pnpm 且自动安装失败——dsh plugin 依赖它，插件无法安装（不影响壳启动）。"
   exit 0
 fi
 
-# ── 安装模式：打印环境信息后开始 ─────────────────────────────────────────
-info "使用内核: $DSH_BIN"
-
-if ! ensure_pnpm; then
-  bad "没有 pnpm，且自动安装失败——dsh 的 plugin 命令依赖它，插件无法安装。"
-  say ""
-  say "  任选一种装上后重跑本脚本："
-  say "    corepack enable pnpm                      # Node 自带，最省事"
-  say "    npm i -g --prefix \"\$HOME/.local\" pnpm      # 用户级，不需要 root"
-  say ""
-  exit 0   # 缺 pnpm 不阻塞壳本身启动
-fi
-
-say ""
-say "════════════════════════════════════════════════════════════════════════════════════════════════════════════"
-say " 默认插件安装（dsh-im / remote-bridge / armory / market）"
-say "══════════════════════════════════════════════════════════════════════════════════════════════════════════"
+emit ""
+emit "════ 默认插件补齐（dsh-im / remote-bridge / armory / market）════"
 
 fail=0
 total="${#PLUGINS[@]}"
 idx=0
-t_all=0
 for pkg in "${PLUGINS[@]}"; do
   idx=$((idx + 1))
-  if [ "$FORCE" != "force" ] && installed "$pkg"; then
-    ok "[$idx/$total] $pkg 已安装，跳过"
+  if [ "$MODE" != "force" ] && installed "$pkg"; then
+    emit_ok "[$idx/$total] $pkg 已安装，跳过（不覆盖你的版本）"
     continue
   fi
-  info "[$idx/$total] 安装 $pkg …（下载依赖中，请稍候）"
-  # registry 只能通过环境变量传给 pnpm：`dsh plugin add` 不认 --registry
-  # （实测报 unknown option '--registry' 且触发 too many arguments）。
-  # 语序实测：`dsh plugin --profile web add <pkg>` 正确。
-  t0="$(date +%s)"
-  output="$(npm_config_registry="$NPM_REGISTRY" "$DSH_BIN" plugin --profile web add "$pkg" 2>&1)"
-  rc=$?
-  t1="$(date +%s)"
-  dur=$((t1 - t0)); t_all=$((t_all + dur))
-  if [ "$rc" -eq 0 ]; then
-    ok "[$idx/$total] $pkg 安装成功（${dur}s）"
+  emit_info "[$idx/$total] 安装 $pkg …（下载依赖中，请稍候）"
+  # 实时转发 npm/pnpm 进度到 stderr：tty 下直接可见，后台则进日志；
+  # 仍保留最后 15 行用于失败诊断（写到临时文件，避免 $() 把进度吞掉）。
+  local out_file="$HOME/.dsh-desktop/plugin-$pkg.install.log"
+  : >"$out_file" 2>/dev/null || out_file=""
+  if [ "${DSH_PLUGIN_DRYRUN:-}" = "1" ]; then
+    emit_info "[dryrun] npm_config_registry=$NPM_REGISTRY $DSH_BIN plugin --profile $PROFILE add $pkg"
+    rc=0
   else
-    bad "[$idx/$total] $pkg 安装失败（${dur}s），dsh/pnpm 输出如下："
-    printf '%s\n' "$output" | sed 's/^/    | /' | tail -15
+    # 注意：不要把 --registry 传给 dsh plugin add（实测报 unknown option）。
+    if [ -n "$out_file" ]; then
+      npm_config_registry="$NPM_REGISTRY" "$DSH_BIN" plugin --profile "$PROFILE" add "$pkg" > >(tee -a "$out_file") 2>&1
+      rc=${PIPESTATUS[0]}
+      output="$(cat "$out_file" 2>/dev/null)"
+    else
+      npm_config_registry="$NPM_REGISTRY" "$DSH_BIN" plugin --profile "$PROFILE" add "$pkg"
+      rc=$?
+      output=""
+    fi
+  fi
+  log "plugin add $pkg rc=$rc"
+  if [ "$rc" -eq 0 ]; then
+    emit_ok "[$idx/$total] $pkg 安装成功"
+  else
+    emit_bad "[$idx/$total] $pkg 安装失败（rc=$rc）："
+    printf '%s\n' "$output" | sed 's/^/    | /' | tail -15 | while IFS= read -r line; do
+      emit "$line"; log "$line"
+    done
     fail=$((fail + 1))
   fi
 done
 
-say ""
-[ "$total" -gt 1 ] && info "本轮共 ${t_all}s（已装的插件不重装；下次运行会直接跳过）"
 if [ "$fail" -eq 0 ]; then
-  ok "默认插件全部就绪"
-  # 成功印记：记下「本壳版本下插件已齐」。start-shell.sh 用它做快路径，
-  # 免得每次启动都跑一次 `dsh plugin list`（要拉起 pnpm，1~3 秒）。
-  # 版本号取自壳的 package.json——升级后版本变化 → 印记失配 → 重新查一次。
-  ver="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-          "$SHELL_DIR/package.json" 2>/dev/null | head -1)"
-  if [ -n "$ver" ]; then
-    mkdir -p "${HOME}/.dsh-desktop" 2>/dev/null
-    printf '%s\n' "$ver" > "${HOME}/.dsh-desktop/.plugins-ok" 2>/dev/null || true
+  emit_ok "默认插件全部就绪（profile=$PROFILE）"
+  if [ -n "$CURRENT_VERSION" ]; then
+    printf '%s\n' "$CURRENT_VERSION" >"$MARKER" 2>/dev/null || true
   fi
 else
-  bad "$fail 个插件安装失败（可稍后手动执行：bash $SCRIPT_PATH force）"
+  emit_bad "$fail 个插件安装失败；可稍后手动执行：bash $SCRIPT_PATH force"
 fi
-exit 0   # 插件失败不阻塞启动，永远 0
+# 失败不阻断启动：永远 0。
+exit 0

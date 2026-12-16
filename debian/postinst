@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# 安装后：以「安装用户」（不是 root）身份在后台补齐运行时与默认插件。
+#
+# ── 铁律 ────────────────────────────────────────────────────────────────
+# maintainer script 是 dpkg 事务的一部分：它每阻塞一秒，整机包管理
+# （apt / 应用商店）就多瘫痪一秒（全局只有一把 /var/lib/dpkg/lock-frontend）。
+# 所以：
+#   1. 所有联网 / 耗时动作一律 setsid + nohup 后台 detach，绝不在前台等；
+#   2. 后台任务完整接管三个标准 fd（</dev/null >>log 2>&1），否则 dpkg
+#      退出后写端仍被攥着，图形安装器读不到 EOF，界面停在「无进度」；
+#   3. 降权后显式重设 HOME —— runuser 不像 login shell 那样改 HOME，不指定
+#      的话后台任务会带着 HOME=/root 运行，把运行时装进 root 家目录；
+#   4. 全程不用 set -e，末尾恒 exit 0：自检失败不能让装包事务回滚。
+#
+# 跳过后台预下载：
+#   sudo DSH_NO_POSTINST_DOWNLOAD=1 apt install ./xxx.deb
+# （仍会补装轻量插件；插件已装时秒退。）
+set -uo pipefail
+
+INSTALL_DIR="/opt/dsh-deepin-shell"
+BOOTSTRAP="$INSTALL_DIR/tools/bootstrap.sh"
+PLUGINS_SH="$INSTALL_DIR/tools/install-plugins.sh"
+
+printf '\n'
+printf 'dsh-deepin-shell 1.0.0 已安装到 %s\n' "$INSTALL_DIR"
+printf '\n'
+
+# 幂等重建 /usr/bin 启动器软链：dpkg 解包会放入它，但历史上升级路径的
+# postrm 曾误删过它。这里每次安装/升级都补一次，确保命令始终可用。
+LAUNCHER="/usr/bin/dsh-deepin-shell"
+WRAPPER="$INSTALL_DIR/bin/dsh-deepin-shell"
+if [ -e "$WRAPPER" ] && [ ! -e "$LAUNCHER" ] && [ ! -L "$LAUNCHER" ]; then
+  ln -s "$WRAPPER" "$LAUNCHER" 2>/dev/null || true
+fi
+
+# 野生环境下 coreutils 的 timeout 未必存在；缺失时退化为直接执行。
+run_capped() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; else "$@"; fi
+}
+
+# ── 认人：sudo 用户 → 活跃登录用户 → /home 下第一个真实用户 ────────────
+INSTALL_USER="${SUDO_USER:-}"
+if [ -z "$INSTALL_USER" ] || [ "$INSTALL_USER" = "root" ]; then
+  if command -v loginctl >/dev/null 2>&1; then
+    INSTALL_USER="$(run_capped 10 loginctl list-users --no-legend 2>/dev/null \
+      | awk '{print $2}' | grep -v '^root$' | head -1 || true)"
+  fi
+fi
+if [ -z "$INSTALL_USER" ]; then
+  for candidate in /home/*; do
+    [ -d "$candidate" ] || continue
+    name="${candidate##*/}"
+    if id "$name" >/dev/null 2>&1; then INSTALL_USER="$name"; break; fi
+  done
+fi
+if [ -z "$INSTALL_USER" ] || [ "$INSTALL_USER" = "root" ] \
+   || ! id "$INSTALL_USER" >/dev/null 2>&1; then
+  printf '（未能识别安装用户，跳过后台预热；首次启动会自动补齐）\n'
+  exit 0
+fi
+
+INSTALL_HOME="$(getent passwd "$INSTALL_USER" 2>/dev/null | cut -d: -f6 || true)"
+[ -n "$INSTALL_HOME" ] || INSTALL_HOME="/home/$INSTALL_USER"
+LOG_FILE="$INSTALL_HOME/.dsh-desktop/bootstrap-postinst.log"
+
+# ── 后台预热命令：单个任务内串行，避免并发争抢 npm/pnpm 缓存 ─────────────
+WARMUP=""
+if [ "${DSH_NO_POSTINST_DOWNLOAD:-}" != "1" ] && [ -f "$BOOTSTRAP" ]; then
+  WARMUP="bash '$BOOTSTRAP' --postinst"
+fi
+if [ -f "$PLUGINS_SH" ]; then
+  [ -n "$WARMUP" ] && WARMUP="$WARMUP; "
+  WARMUP="${WARMUP}bash '$PLUGINS_SH'"
+fi
+if [ -z "$WARMUP" ]; then
+  printf '（无后台预热项）\n'
+  exit 0
+fi
+
+# 内层（已降权）自己建目录、切到家目录，再把输出写进日志：
+# 这样日志属主是用户本人，而不是 root 先创建后 chown。
+INNER="mkdir -p '$INSTALL_HOME/.dsh-desktop' && cd '$INSTALL_HOME' && { $WARMUP; } >>'$LOG_FILE' 2>&1"
+
+if command -v runuser >/dev/null 2>&1; then
+  runuser -u "$INSTALL_USER" -- \
+    env HOME="$INSTALL_HOME" USER="$INSTALL_USER" LOGNAME="$INSTALL_USER" \
+    setsid nohup bash -c "$INNER" </dev/null >/dev/null 2>&1 &
+else
+  # su - 自带 login 语义（HOME 已正确），无需再 env 一次。
+  su - "$INSTALL_USER" -c \
+    "setsid nohup bash -c \"$INNER\" </dev/null >/dev/null 2>&1 &"
+fi
+
+printf '正在为 %s 后台补齐运行时与插件（不阻塞安装）…\n' "$INSTALL_USER"
+printf '日志：%s\n' "$LOG_FILE"
+printf '跳过预下载：sudo DSH_NO_POSTINST_DOWNLOAD=1 apt install ./xxx.deb\n'
+printf '\n'
+printf '安装事务已结束（后台预热不影响包管理器）。\n'
+exit 0

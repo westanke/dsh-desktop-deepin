@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DeepSeek Harness 桌面壳
+GenericName=DeepSeek Harness
+Comment=面向 Deepin / UOS 的 DeepSeek Harness 桌面壳（首次启动会下载运行时）
+Exec=dsh-deepin-shell
+Icon=dsh-deepin-shell
+Terminal=false
+Categories=Development;
+Keywords=DSH;DeepSeek;Harness;开发;AI;
+StartupNotify=true
+StartupWMClass=dsh-deepin-shell

@@ -1,107 +1,70 @@
 /**
- * Bounded, redacted capture of the kernel's output.
+ * 日志脱敏：内核输出里可能带一次性 token、Cookie、Authorization、
+ * 以及 `?token=` 查询串。推送到启动页/落盘前必须先脱敏。
  *
+ * 纯函数，零依赖，便于单测。
  * @module log-redact
  */
 
-/**
- * Patterns for things that must never reach the log buffer.
- *
- * Matching is by *shape*, which is a real limitation and worth stating plainly: a
- * credential that does not look like one gets through. This is a second line of defence
- * behind not logging secrets in the first place, not a guarantee.
- *
- * @type {ReadonlyArray<{pattern: RegExp, replace: string}>}
- */
-const RULES = Object.freeze([
-  // `sk-...` style API keys, the form DeepSeek and OpenAI-compatible providers issue.
-  { pattern: /\bsk-[A-Za-z0-9_-]{16,}/g, replace: 'sk-[redacted]' },
-  // GitHub tokens, which turn up whenever someone pastes one into a session.
-  { pattern: /\bgh[pousr]_[A-Za-z0-9]{16,}/g, replace: 'gh?_[redacted]' },
-  { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}/g, replace: 'github_pat_[redacted]' },
-  // `Authorization: Bearer <token>` in anything that echoes a request.
-  { pattern: /\b(bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, replace: '$1[redacted]' },
-  // Assignments to an obviously secret-named variable, in env dumps or JSON.
-  // The optional quotes around the name matter: in JSON the key is `"apiToken":`, so a
-  // pattern demanding the separator immediately after the name misses every JSON payload.
-  {
-    pattern:
-      /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)("?\s*[=:]\s*"?)([^\s"',}]{8,})/gi,
-    replace: '$1$2[redacted]',
-  },
-])
+/** 需要整体打掉的敏感 query 参数名（大小写不敏感）。 */
+const SENSITIVE_QUERY = ['token', 'access_token', 'sig', 'signature']
 
 /**
- * Replaces anything credential-shaped in `text`.
+ * 把一段文本里出现的敏感信息替换成 `[redacted]`。
+ *
+ * 处理顺序：先 query 参数，再常见的 `Header: value` 形式，最后裸的
+ * JWT/长十六进制串不做处理（避免误伤正常日志），因为内核只在
+ * `dsh web: .../?token=xxx` 这一处打印凭据，抓住它即可。
  *
  * @param {string} text
  * @returns {string}
  */
 export function redact(text) {
-  let output = text
-  for (const { pattern, replace } of RULES) {
-    output = output.replace(pattern, replace)
+  if (typeof text !== 'string' || text.length === 0) return text
+  let out = text
+  // ?token=abc&x=1 / &token=abc（ URL 里 token 后面到 & 或空白或结尾）
+  for (const key of SENSITIVE_QUERY) {
+    const re = new RegExp(`([?&]${key}=)[^&\\s"']+`, 'gi')
+    out = out.replace(re, `$1[redacted]`)
   }
-  return output
+  // Set-Cookie / Cookie / Authorization: ...
+  out = out.replace(/(Set-Cookie|Cookie|Authorization|X-Api-Key)\s*:\s*[^\r\n]+/gi, '$1: [redacted]')
+  return out
 }
 
 /**
- * A fixed-size ring of recent log lines.
+ * 有界日志缓冲：保留最近 `limit` 行，读出时整体脱敏。
  *
- * Redaction happens on the way in, not on the way out: a secret that is stored raw and
- * cleaned up at read time still spent that whole time sitting in this process's memory,
- * where a crash dump would find it.
- *
- * The count of dropped lines is kept and reported, because "the log does not mention it"
- * and "the log overflowed before you looked" lead to opposite conclusions when debugging.
+ * 之所以在读取时脱敏而不是写入时，是为了让 `KernelProcess` 能从**原始**
+ * chunk 里抓 token（见 kernel-process.js），同时保证任何消费者拿到的都是
+ * 脱敏后的文本。
  */
 export class LogBuffer {
-  /** @type {string[]} */
-  #lines = []
-  #dropped = 0
-  #limit
-
-  /** @param {number} [limit] - how many lines to retain */
+  /** @param {number} limit 最多保留多少条 */
   constructor(limit = 2000) {
-    this.#limit = limit
+    this.limit = limit
+    /** @type {string[]} */
+    this.lines = []
   }
 
-  /**
-   * Appends one chunk, splitting it into lines.
-   *
-   * @param {string} chunk
-   * @returns {void}
-   */
-  push(chunk) {
-    for (const line of redact(chunk).split(/\r?\n/)) {
-      if (line === '') continue
-      this.#lines.push(line)
+  /** @param {string} text */
+  push(text) {
+    for (const line of String(text).split(/\r?\n/)) {
+      if (line.length === 0) continue
+      this.lines.push(line)
     }
-
-    if (this.#lines.length > this.#limit) {
-      const excess = this.#lines.length - this.#limit
-      this.#lines.splice(0, excess)
-      this.#dropped += excess
+    if (this.lines.length > this.limit) {
+      this.lines.splice(0, this.lines.length - this.limit)
     }
   }
 
-  /** @returns {string[]} the retained lines, oldest first */
-  lines() {
-    return [...this.#lines]
-  }
-
-  /** @returns {number} how many lines were discarded to stay within the limit */
-  dropped() {
-    return this.#dropped
-  }
-
-  /**
-   * The buffer as text, with an explicit note when older lines were dropped.
-   *
-   * @returns {string}
-   */
+  /** @returns {string} 全部脱敏后的文本 */
   text() {
-    const header = this.#dropped > 0 ? [`… ${this.#dropped} earlier line(s) dropped`] : []
-    return [...header, ...this.#lines].join('\n')
+    return redact(this.lines.join('\n'))
+  }
+
+  /** @returns {number} 当前行数 */
+  get size() {
+    return this.lines.length
   }
 }
