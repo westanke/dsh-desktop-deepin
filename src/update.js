@@ -100,13 +100,19 @@ export const PROVIDERS = Object.freeze({
 export function selectDebAsset(assets, arch = 'x64') {
   const list = Array.isArray(assets) ? assets : []
   const debArch = arch === 'arm64' ? 'arm64' : 'amd64'
+  const otherArch = arch === 'arm64' ? 'amd64' : 'arm64'
   const withUrl = list
     .filter((a) => typeof a?.browser_download_url === 'string')
     .map((a) => ({ name: String(a.name ?? ''), url: a.browser_download_url }))
+    .filter((a) => a.name.toLowerCase().endsWith('.deb'))
 
-  const archMatch = withUrl.find((a) => a.name.endsWith('.deb') && a.name.includes(`-${debArch}.deb`))
-  if (archMatch) return archMatch
-  const anyDeb = withUrl.find((a) => a.name.endsWith('.deb'))
+  // 架构标记在文件名里可能是连字符（-amd64.deb）或下划线（_amd64.deb），
+  // 历史包名 DeepSeek-Harness-Desktop-x-amd64.deb 与新包名 dsh-deepin-shell_x_amd64.deb
+  // 两种都要认。先排除明确标成另一架构的包，再挑本架构的。
+  const isArch = (name, a) => name.includes(`-${a}.deb`) || name.includes(`_${a}.deb`)
+  const exact = withUrl.find((a) => !isArch(a.name, otherArch) && isArch(a.name, debArch))
+  if (exact) return exact
+  const anyDeb = withUrl.find((a) => !isArch(a.name, otherArch))
   return anyDeb ?? null
 }
 

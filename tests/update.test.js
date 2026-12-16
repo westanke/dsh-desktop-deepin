@@ -36,7 +36,7 @@ test('isNewer 判定新旧', () => {
 })
 
 // ── 资产选择 ─────────────────────────────────────────────────────────
-test('selectDebAsset 优先匹配架构，退化到任意 deb', () => {
+test('selectDebAsset 按架构选，忽略非 deb 资产', () => {
   const assets = [
     { name: 'foo-1.0.0-arm64.deb', browser_download_url: 'http://x/arm64.deb' },
     { name: 'foo-1.0.0-amd64.deb', browser_download_url: 'http://x/amd64.deb' },
@@ -45,8 +45,19 @@ test('selectDebAsset 优先匹配架构，退化到任意 deb', () => {
   assert.equal(selectDebAsset(assets, 'x64').name, 'foo-1.0.0-amd64.deb')
   assert.equal(selectDebAsset(assets, 'arm64').name, 'foo-1.0.0-arm64.deb')
   assert.equal(selectDebAsset([assets[2]], 'x64'), null)
-  // 只有 arm64 时，x64 退化到任意 deb
-  assert.equal(selectDebAsset([assets[0]], 'x64').name, 'foo-1.0.0-arm64.deb')
+  // 只有另一架构的包时宁可不选，也不把 arm64 误给 amd64 用户
+  assert.equal(selectDebAsset([assets[0]], 'x64'), null)
+})
+
+test('selectDebAsset 认下划线命名，且不给 amd64 误选 arm64', () => {
+  const assets = [
+    { name: 'dsh-deepin-shell_1.0.0_arm64.deb', browser_download_url: 'http://x/arm64' },
+    { name: 'dsh-deepin-shell_1.0.0_amd64.deb', browser_download_url: 'http://x/amd64' },
+  ]
+  assert.equal(selectDebAsset(assets, 'x64').name, 'dsh-deepin-shell_1.0.0_amd64.deb')
+  assert.equal(selectDebAsset(assets, 'arm64').name, 'dsh-deepin-shell_1.0.0_arm64.deb')
+  // 只有 arm64 包时，amd64 也不该误选它（宁可不选也不给错架构）
+  assert.equal(selectDebAsset([assets[0]], 'x64'), null)
 })
 
 test('parseRelease 从 Release 响应提取版本 + 资产', () => {
