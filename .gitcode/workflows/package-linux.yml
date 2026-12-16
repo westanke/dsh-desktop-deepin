@@ -62,3 +62,26 @@ jobs:
         with:
           name: linux-deb-${{ matrix.arch }}
           path: release/*.deb
+
+      # AtomGit Runner 注入 ATOMGIT_TOKEN / ATOMGIT_REF_NAME；脚本在打 tag 时
+      # 创建 Release 并把本架构 deb 挂上去（与 Gitee 同源，供自动更新降级用）。
+      - name: Publish AtomGit release
+        if: startsWith(ATOMGIT_REF_NAME, 'v')
+        env:
+          PLATFORM: atomgit
+          TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+          TAG: ${{ ATOMGIT_REF_NAME }}
+          OWNER: westanke163
+          REPO: dsh-desktop-deepin
+        run: node tools/publish-release.mjs
+
+      # 同步到 Gitee（国内用户的更新降级源）。无 GITEE_TOKEN 时脚本优雅跳过。
+      - name: Sync Gitee release
+        if: startsWith(ATOMGIT_REF_NAME, 'v')
+        env:
+          PLATFORM: gitee
+          TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ ATOMGIT_REF_NAME }}
+          OWNER: westanke
+          REPO: dsh-desktop-deepin
+        run: node tools/publish-release.mjs
