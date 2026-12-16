@@ -35,7 +35,7 @@ const version = tag.replace(/^v/i, '')
 const isGitee = platform === 'gitee'
 const apiBase = isGitee
   ? (process.env.GITEE_API_URL || 'https://gitee.com/api/v5').replace(/\/+$/, '')
-  : (process.env.ATOMGIT_API_URL || 'https://api.atomgit.com').replace(/\/+$/, '')
+  : (process.env.ATOMGIT_API_URL || 'https://api.atomgit.com/api/v5').replace(/\/+$/, '')
 const api = `${apiBase}/repos/${owner}/${repo}`
 
 async function request(path, { method = 'GET', json, form } = {}) {
