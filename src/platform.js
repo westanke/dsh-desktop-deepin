@@ -1,16 +1,87 @@
 /**
- * Deepin / UOS 平台适配。纯函数 + 只读探测，尽量不依赖 Electron。
+ * 平台适配。纯函数 + 只读探测，尽量不依赖 Electron。
  *
- * 覆盖需求文档里的四个 Deepin/UOS 专属坑：
+ * Linux/Deepin/UOS 专属坑：
  *  1. /etc/timezone 是 Asia/Beijing / PRC 等 Chromium 不认的名字 → 映射为 Asia/Shanghai
  *  2. 终端模拟器缺失 → 按固定顺序降级
  *  3. 原生目录对话框（zenity/kdialog）不一定存在 → 探测后降级浏览模式
  *  4. 首次双击「是否信任该应用」提示 → 文档说明（见 README）
+ *
+ * Windows 适配（v1.1 新增）：PATH 分隔符、可执行文件后缀、用户配置目录、
+ * 内核 bin.js 兜底路径都按平台分流；默认参数仍按 Linux，保持既有测试与
+ * 行为不变。所有函数接受显式 platform/host 注入，便于单测。
  * @module platform
  */
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
+
+/** 当前是否 Windows。可注入 platform 覆盖（测试用）。 */
+export function isWindows(platform = process.platform) {
+  return platform === 'win32'
+}
+
+/** PATH 分隔符：Windows 分号，POSIX 冒号。 */
+export function pathDelimiter(platform = process.platform) {
+  return isWindows(platform) ? ';' : ':'
+}
+
+/** 可执行文件后缀：Windows 上 node/dsh 是 .exe/.cmd。 */
+export function exeSuffix(platform = process.platform) {
+  return isWindows(platform) ? '.exe' : ''
+}
+
+/**
+ * 用户覆盖份配置目录。
+ * - Windows：%APPDATA%\dsh-deepin-shell\config.json（APPDATA 优先，退化到 home\AppData\Roaming）
+ * - POSIX：~/.config/dsh-deepin-shell/config.json
+ * @param {string} home
+ * @param {Record<string, string|undefined>} env
+ * @param {string} platform
+ */
+export function userConfigPath(home, env = process.env, platform = process.platform) {
+  if (isWindows(platform)) {
+    const appData = env.APPDATA || joinWin(home, 'AppData', 'Roaming')
+    return joinWin(appData, 'dsh-deepin-shell', 'config.json')
+  }
+  return joinPosix(home, '.config', 'dsh-deepin-shell', 'config.json')
+}
+
+/**
+ * 私有运行时目录（自举下载 Node/Electron/dsh 的地方）。
+ * - Windows：%LOCALAPPDATA%\dsh-deepin-shell\runtime
+ * - POSIX：~/.dsh-desktop/runtime
+ * 必须与 bootstrap.ps1 / bootstrap.sh 的落点一致。
+ */
+export function runtimeDir(home, env = process.env, platform = process.platform) {
+  if (isWindows(platform)) {
+    const local = env.LOCALAPPDATA || joinWin(home, 'AppData', 'Local')
+    return joinWin(local, 'dsh-deepin-shell', 'runtime')
+  }
+  return joinPosix(home, '.dsh-desktop', 'runtime')
+}
+
+/**
+ * Electron userData 默认目录。
+ * - Windows：%LOCALAPPDATA%\dsh-deepin-shell\data-shell
+ * - POSIX：~/.local/share/dsh-deepin-shell/data-shell
+ */
+export function userDataDir(home, env = process.env, platform = process.platform) {
+  if (isWindows(platform)) {
+    const local = env.LOCALAPPDATA || joinWin(home, 'AppData', 'Local')
+    return joinWin(local, 'dsh-deepin-shell', 'data-shell')
+  }
+  return joinPosix(home, '.local', 'share', 'dsh-deepin-shell', 'data-shell')
+}
+
+/** Windows 路径拼接（反斜杠），供上面的纯函数用。 */
+function joinWin(...parts) {
+  return parts.filter(Boolean).join('\\').replace(/[\\/]+/g, '\\')
+}
+/** POSIX 路径拼接（正斜杠）。 */
+function joinPosix(...parts) {
+  return parts.filter(Boolean).join('/').replace(/\/+/g, '/')
+}
 
 /** 终端模拟器降级顺序（需求文档指定）。 */
 export const TERMINAL_CANDIDATES = Object.freeze([
@@ -45,9 +116,11 @@ export const TZ_ALIASES = Object.freeze({
  * @param {string} [options.etcTimezone] - /etc/timezone 内容，便于测试注入
  * @returns {string | undefined} 需要设置的 TZ；undefined 表示不动
  */
-export function resolveTimezone({ env = process.env, etcTimezone } = {}) {
+export function resolveTimezone({ env = process.env, etcTimezone, platform = process.platform } = {}) {
   const explicit = env.TZ
   if (typeof explicit === 'string' && explicit.length > 0) return normalizeTimezone(explicit)
+  // Windows 没有 /etc/timezone，交给 Chromium 自己按系统时区处理。
+  if (isWindows(platform)) return undefined
   let raw = etcTimezone
   if (raw === undefined) {
     try {
@@ -70,20 +143,27 @@ export function normalizeTimezone(name) {
  * PATH 中查找可执行文件。用 `command -v` 语义，纯 Node 实现，避免 shell 依赖。
  * @param {string} name
  * @param {string} [pathValue]
+ * @param {string} [platform] - 测试可注入 'win32'
  */
-export function which(name, pathValue = process.env.PATH ?? '') {
-  if (name.includes('/')) return existsSync(name) ? name : null
-  for (const dir of pathValue.split(':')) {
+export function which(name, pathValue = process.env.PATH ?? '', platform = process.platform) {
+  const sep = isWindows(platform) ? '\\' : '/'
+  if (name.includes('/') || name.includes('\\')) return existsSync(name) ? name : null
+  // Windows 上 PATH 里可能是 "C:\Program Files\nodejs" 这种带反斜杠的目录，
+  // 分隔符是分号；同名 .exe/.cmd/.bat 都要认。
+  const exts = isWindows(platform) ? ['', '.exe', '.cmd', '.bat'] : ['']
+  for (const dir of pathValue.split(pathDelimiter(platform))) {
     if (dir.length === 0) continue
-    const candidate = joinPath(dir, name)
-    if (existsSync(candidate)) return candidate
+    for (const ext of exts) {
+      const candidate = joinPath(dir, name + ext, sep)
+      if (existsSync(candidate)) return candidate
+    }
   }
   return null
 }
 
 /** 极简路径拼接，避免为纯字符串逻辑引入 path 模块耦合到测试。 */
-function joinPath(dir, name) {
-  return dir.endsWith('/') ? `${dir}${name}` : `${dir}/${name}`
+function joinPath(dir, name, sep = '/') {
+  return dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`
 }
 
 /**

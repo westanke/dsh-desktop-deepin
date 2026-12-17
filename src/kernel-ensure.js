@@ -32,6 +32,8 @@ export function kernelCheckFromConfig(config) {
  * @param {(msg:string)=>void} [opts.fail]
  * @param {string} [opts.bootstrapCommand] bootstrap.sh 的子命令，默认 install；
  *        launch.js 传 visible-install 以便在可见终端里显示下载进度。
+ * @param {string} [opts.bootstrapHint] 补齐失败时给用户看的手动命令提示；
+ *        默认 Linux 的 bash 命令，Windows 传 powershell 命令。
  * @returns {{config:object, check:object, bootstrapped:boolean, bootstrapStatus:number|null}}
  */
 export function ensureKernel({
@@ -42,6 +44,7 @@ export function ensureKernel({
   log = () => {},
   fail = () => {},
   bootstrapCommand = 'install',
+  bootstrapHint = 'bash tools/bootstrap.sh install',
 }) {
   const first = detect(config)
   if (first?.ok) {
@@ -51,7 +54,7 @@ export function ensureKernel({
   log('内核未就绪，正在补齐（国内源，仅首次下载，已装的不覆盖）…')
   const result = runBash('bootstrap.sh', [bootstrapCommand]) ?? {}
   if (result.status !== 0) {
-    fail('内核补齐失败，请检查网络后重试：bash tools/bootstrap.sh install')
+    fail(`内核补齐失败，请检查网络后重试：${bootstrapHint}`)
   }
 
   let next = config

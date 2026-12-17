@@ -117,18 +117,42 @@ export function selectDebAsset(assets, arch = 'x64') {
 }
 
 /**
- * 从某个平台的 Release 响应里提取「版本 + deb 资产」。
+ * 从 Release 资产里挑出匹配架构的 Windows 安装包（.exe）。
+ * 命名约定：dsh-deepin-shell-<version>-win-<arch>-setup.exe。
+ * 找不到本架构的 exe 时不退化到另一架构（避免 ARM64 机器装成 x64）。
+ *
+ * @param {Array<{name?: string, browser_download_url?: string}>} assets
+ * @param {string} arch - 'x64' / 'arm64'
+ * @returns {{name: string, url: string}|null}
+ */
+export function selectExeAsset(assets, arch = 'x64') {
+  const list = Array.isArray(assets) ? assets : []
+  const withUrl = list
+    .filter((a) => typeof a?.browser_download_url === 'string')
+    .map((a) => ({ name: String(a.name ?? ''), url: a.browser_download_url }))
+    .filter((a) => /-win-(x64|arm64)-setup\.exe$/i.test(a.name))
+  // 先精确匹配本架构；再退化到任何 win setup exe（兼容早期命名）。
+  const exact = withUrl.find((a) => new RegExp(`-win-${arch}-setup\\.exe$`, 'i').test(a.name))
+  return exact ?? withUrl[0] ?? null
+}
+
+/**
+ * 从某个平台的 Release 响应里提取「版本 + 资产」。
+ * platform 决定挑 deb（Linux）还是 exe（Windows）。
  *
  * @param {unknown} release
  * @param {object} provider - PROVIDERS 里的一项
  * @param {string} arch
+ * @param {string} platform - 'linux' / 'win32'，默认 linux
  * @returns {{version: string, asset: {name: string, url: string}}|null}
  */
-export function parseRelease(release, provider, arch = 'x64') {
+export function parseRelease(release, provider, arch = 'x64', platform = 'linux') {
   if (!release || typeof release !== 'object') return null
   const tag = release[provider.tagKey]
   if (typeof tag !== 'string' || tag.trim() === '') return null
-  const asset = selectDebAsset(release.assets, arch)
+  const asset = platform === 'win32'
+    ? selectExeAsset(release.assets, arch)
+    : selectDebAsset(release.assets, arch)
   if (!asset) return null
   return { version: tag.trim(), asset }
 }
@@ -143,9 +167,10 @@ export function parseRelease(release, provider, arch = 'x64') {
  * @param {string} options.current - 当前版本
  * @param {string} options.arch
  * @param {(url: string) => Promise<{ok: boolean, json: () => Promise<any>}>} options.fetchImpl
+ * @param {string} [options.platform] - 'linux' / 'win32'，默认 linux
  * @returns {Promise<{provider: string, version: string, asset: {name: string, url: string}}|null>}
  */
-export async function checkForUpdate({ providers, owner, repo, current, arch = 'x64', fetchImpl = fetch }) {
+export async function checkForUpdate({ providers, owner, repo, current, arch = 'x64', fetchImpl = fetch, platform = 'linux' }) {
   for (const providerName of providers) {
     const provider = PROVIDERS[providerName]
     if (!provider) continue
@@ -153,7 +178,7 @@ export async function checkForUpdate({ providers, owner, repo, current, arch = '
     try {
       const res = await fetchImpl(url)
       if (!res?.ok) continue
-      const parsed = parseRelease(await res.json(), provider, arch)
+      const parsed = parseRelease(await res.json(), provider, arch, platform)
       if (parsed && isNewer(parsed.version, current)) {
         return { provider: providerName, version: parsed.version, asset: parsed.asset }
       }
@@ -219,10 +244,15 @@ export async function downloadDeb({ url, destDir, fileName, fetchImpl = fetch, f
  * @param {string} info.version - 目标版本
  * @param {string} info.debPath - 已下载 deb 的绝对路径
  * @param {string} [info.provider] - 来源平台
+ * @param {string} [info.platform] - 'linux' / 'win32'，默认 linux
  * @returns {string}
  */
-export function buildInstallMessage({ version, debPath, provider }) {
+export function buildInstallMessage({ version, debPath, provider, platform = 'linux' }) {
   const from = provider ? `\n\n更新源：${provider}` : ''
+  if (platform === 'win32') {
+    return `已下载新版 v${version}。\n\n请双击运行下载的安装包完成升级：\n\n  ${debPath}${from}\n\n` +
+      '升级会保留你的会话、配置与凭据。'
+  }
   return `已下载新版 v${version}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install ./${debPath}${from}\n\n` +
     '升级会保留你的会话、配置与凭据；旧的 deepseek-harness-desktop 包会被自动替换。'
 }

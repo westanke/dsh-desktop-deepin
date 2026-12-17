@@ -1,12 +1,13 @@
 # DSH Deepin/UOS Shell
 
-面向 Deepin / UOS 的 Electron 桌面壳。本项目从零重写，不沿用旧 `dsh-desktop-deepin` 的代码——但**仓库就是旧的 `dsh-desktop-deepin`（三平台地址不变），旧代码作为历史提交保留**；源码位于 `src/`、`renderer/`，配置见 `config.json`。壳本身只负责把 DSH 内核包装成一个原生桌面应用：启动内核、加载官方 Web UI、提供托盘与右键菜单，并在 Deepin/UOS 上处理一系列系统差异。升级与自动更新见第 12.1 节。
+面向 Deepin / UOS（并支持 Windows x64 / ARM64）的 Electron 桌面壳。本项目从零重写，不沿用旧 `dsh-desktop-deepin` 的代码——但**仓库就是旧的 `dsh-desktop-deepin`（三平台地址不变），旧代码作为历史提交保留**；源码位于 `src/`、`renderer/`，配置见 `config.json`。壳本身只负责把 DSH 内核包装成一个原生桌面应用：启动内核、加载官方 Web UI、提供托盘与右键菜单，并在 Deepin/UOS 上处理一系列系统差异。升级与自动更新见第 12.1 节，Windows 安装见第 14 节。
 
 ## 1. 定位与支持范围
 
 - **Deepin / UOS 是第一目标平台，不是顺带支持。** 时区、终端、目录对话框、信任提示等适配都是按这两套系统实测结果设计的（见第 3 节）。
-- **只支持 Linux**，具体为 Deepin / UOS / Debian 系发行版。
-- **不提供 Windows、macOS 安装包。** 代码中虽保留了少量跨平台防御分支（如 `taskkill`），但发布目标只有 Linux deb。
+- **Linux**：Deepin / UOS / Debian 系发行版，发布 deb（amd64 + arm64）。
+- **Windows**：x64 与 ARM64，发布 NSIS `.exe` 安装包（见第 14 节）。
+- **不提供 macOS 安装包。**
 
 > 界面文案（应用菜单、右键菜单、托盘、通知、启动页与错误提示）全部为中文。应用菜单见 `src/app-menu.js`，右键菜单见 `src/context-menu.js`。
 >
@@ -229,4 +230,45 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 | `src/preload.cjs` | 最小只读的 `window.shell` 桥 |
 | `renderer/` | 启动页、错误页 |
 | `tools/`、`debian/` | 启动脚本与 deb 打包脚本 |
-| `tests/core.test.js` | 纯函数单元测试 |
+| `tools/installer.nsi`、`tools/build-windows.mjs` | Windows NSIS 安装脚本与构建器 |
+| `tools/bootstrap.ps1`、`tools/install-plugins.ps1`、`launcher.bat` | Windows 自举、插件补齐与启动器 |
+| `src/platform.js`（win 分支） | Windows 路径 / PATH 分隔符 / 时区适配 |
+| `tests/core.test.js`、`tests/platform-windows.test.js` | 纯函数与平台适配单元测试 |
+
+## 14. Windows 安装包（x64 / ARM64）
+
+从 v1.1 起提供真正的 Windows `.exe` 安装包，两个架构：
+
+| 文件 | 适用 |
+| --- | --- |
+| `dsh-deepin-shell-<版本>-win-x64-setup.exe` | 64 位 Intel/AMD Windows |
+| `dsh-deepin-shell-<版本>-win-arm64-setup.exe` | ARM64 Windows（Surface / 骁龙本等） |
+
+**安装**：双击exe → 选安装目录（默认 `%LOCALAPPDATA%\Programs\dsh-deepin-shell`，**不需要管理员**）→ 桌面与开始菜单自动建快捷方式。安装末尾会后台预下载运行时（国内源、静默、失败不阻断）；不想预下载可在安装前设环境变量 `DSH_NO_PREDOWNLOAD=1`。
+
+**运行时**：与 Linux 同源——安装包只有约 190 KB，不含 Node / Electron / dsh 内核。首次启动（或安装末尾）由 `tools/bootstrap.ps1` 从国内源下载到 `%LOCALAPPDATA%\dsh-deepin-shell\runtime`：
+
+| 组件 | 版本 | 来源 |
+| --- | --- | --- |
+| Node | v24.24.0 | npmmirror，备用华为云 |
+| Electron | v45.3.0 | npmmirror，备用华为云 |
+| dsh 内核 | 最新可用 | registry.npmmirror.com |
+
+架构由包内 `.arch` 标记固定（x64 包只下 x64 运行时，ARM64 包只下 ARM64），避免 WoW64 场景自动检测选错。配置写回 `%APPDATA%\dsh-deepin-shell\config.json`，数据目录 `%LOCALAPPDATA%\dsh-deepin-shell\`，用户会话仍在 `%USERPROFILE%\.dsh`。
+
+**卸载**：控制面板「应用和功能」或开始菜单「卸载」。只删本壳的安装目录、运行时与配置，保留 `%USERPROFILE%\.dsh` 里的会话与凭据。
+
+**状态栏说明**：Windows 无 zenity/kdialog 概念，目录选择器固定走浏览模式；时区交给系统，不读 `/etc/timezone`。这些分支在 `src/platform.js`，由 `tests/platform-windows.test.js` 覆盖。
+
+> 构建（维护者）：在 Linux 上 `apt-get download nsis nsis-common` 解包到 `.scratch/nsis-pkg`，再 `NSIS_ROOT=<该目录> node tools/build-windows.mjs`。NSIS 打包器是 x86 stub，产出的 exe 通吃 x64 / ARM64。
+
+## 15. 检查 dsh 内核更新
+
+应用菜单与托盘都有「检查内核更新」入口（与「检查更新」分开：后者更新的是壳自身的 deb/exe，**本节更新的是 dsh 内核 npm 包**）。点击后：
+
+1. 从**国内源** `registry.npmmirror.com/@deepseek-ai/dsh/latest` 查最新版本；
+2. 与本地内核版本精确比较（支持 `0.3.0-rc.2 → rc.3` 这类预发布递增；正式版 > rc > beta > alpha，不会把 rc 后缀抹掉误判）；
+3. 无新版提示「已是最新」；有新版弹窗说明「当前版本 → 新版本」并提示「更新需重启内核，进行中的任务会中断」；
+4. 用户点「更新」→ 停当前内核 → 用国内源 `npm install -g @deepseek-ai/dsh@latest` 装到私有目录 → 重载配置 → 自动重启内核生效；点「稍后」则不动。
+
+只在用户点击时联网，不做后台轮询。全程国内源（与运行时自举同源），失败有明确提示且会尝试把内核重新拉起，不会让用户停在无内核状态。安装时显式带 `--allow-scripts` 允许 node-pty/koffi 等原生模块脚本，不依赖用户 npmrc。核心逻辑见 `src/kernel-update.js`，菜单接线见 `src/main.js` 的 `checkKernelUpdate`。

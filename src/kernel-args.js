@@ -51,9 +51,10 @@ export function buildKernelArgs({ binPath, port, profile = 'web', noOpen = true,
  * @param {string} options.telemetryMode
  * @param {string} [options.tz]
  * @param {string} [options.nodeBinDir]
+ * @param {string} [options.pathDelimiter] - PATH 分隔符，默认 ':'（Linux）；Windows 传 ';'
  * @returns {Record<string, string>}
  */
-export function buildKernelEnv({ base, dshHome, telemetryMode = 'DISABLED', tz, nodeBinDir }) {
+export function buildKernelEnv({ base, dshHome, telemetryMode = 'DISABLED', tz, nodeBinDir, pathDelimiter = ':' }) {
   /** @type {Record<string, string>} */
   const env = { ...base }
   env.DSH_HOME = dshHome
@@ -61,7 +62,7 @@ export function buildKernelEnv({ base, dshHome, telemetryMode = 'DISABLED', tz, 
   if (tz) env.TZ = tz
   if (nodeBinDir) {
     const current = env.PATH ?? ''
-    env.PATH = env.PATH?.startsWith(nodeBinDir) ? current : `${nodeBinDir}:${current}`
+    env.PATH = env.PATH?.startsWith(nodeBinDir) ? current : `${nodeBinDir}${pathDelimiter}${current}`
   }
   return env
 }

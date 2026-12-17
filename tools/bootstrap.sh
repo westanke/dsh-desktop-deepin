@@ -543,7 +543,10 @@ install_dsh() {
   # npm 依赖下载可能几十秒到几分钟，必须让用户看到"在动"而不是干等。
   local started; started="$(date +%s)"
   info "正在安装 @deepseek-ai/dsh@latest（下载依赖中，可能几十秒）…"
+  # 显式允许内核必需的原生模块脚本（node-pty/koffi/protobufjs 等），
+  # 不依赖用户 ~/.npmrc 里是否恰好配过 allow-scripts——新用户首次自举同样要能用。
   "$npm_bin" install --global --prefix "$prefix" --registry "$NPM_REGISTRY" \
+    --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs \
     --progress=true @deepseek-ai/dsh@latest 2>&1 | tee -a "$logf" >&2
   rc=${PIPESTATUS[0]}
   info "dsh 安装命令结束，用时 $(( $(date '+%s') - started )) 秒"
@@ -775,6 +778,25 @@ case "$cmd" in
     exit 1
     ;;
 
+  update-dsh)
+    # 强制重装最新版内核（国内源），用于「检查内核版本→发现新版→用户同意」流程。
+    # install_dsh 本身就是 npm install -g @deepseek-ai/dsh@latest，覆盖安装即可升级；
+    # 它依赖 Node，故先确保 Node 在 PATH。失败直接返回非零，由主进程提示用户。
+    log "更新 dsh 内核到最新版（国内源）…"
+    detect
+    if [ -z "$NODE_BIN" ]; then
+      bad "未找到 Node，无法更新内核；请先运行 bootstrap.sh install"
+      exit 1
+    fi
+    install_dsh || { bad "内核更新失败，详见 $LOG_FILE"; exit 1; }
+    detect
+    report
+    writeback || { bad "配置写回失败"; exit 1; }
+    save_marker
+    ok "dsh 内核已更新到最新版。"
+    exit 0
+    ;;
+
   install|run)
     detect
     report
@@ -828,7 +850,7 @@ case "$cmd" in
     ;;
 
   *)
-    printf '用法：bootstrap.sh [check|install|run|visible-install|--postinst]\n' >&2
+    printf '用法：bootstrap.sh [check|install|run|visible-install|update-dsh|--postinst]\n' >&2
     exit 2
     ;;
 esac

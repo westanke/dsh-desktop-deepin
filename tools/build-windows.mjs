@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+/**
+ * Windows 安装包构建器（在 Linux 上运行）。
+ *
+ * 思路：本机没有 wine/makensis 系统安装，但 apt 源能下到 nsis 与 nsis-common，
+ * 解包到 .scratch/nsis-pkg 后用 NSISDIR 指过去即可编译。NSIS 打包器是 x86 stub，
+ * 产出的 .exe 安装包能在 x64 与 ARM64 Windows 上运行；运行时（Node/Electron/dsh）
+ * 不随包分发，由 bootstrap.ps1 首启动/安装末尾下载，因此包体只有几百 KB。
+ *
+ * 用法：
+ *   node tools/build-windows.mjs            # 打 x64 + arm64 两个 exe
+ *   node tools/build-windows.mjs x64        # 只打一个
+ *   NSIS_ROOT=<路径> node tools/build-windows.mjs   # 指定 nsis 解包根
+ */
+import { cpSync, mkdirSync, existsSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const SHELL_ROOT = resolve(__dirname, '..')
+const SCRATCH = resolve(SHELL_ROOT, '.scratch', 'winbuild')
+const NSIS_PKG = resolve(SHELL_ROOT, '.scratch', 'nsis-pkg')
+const NSIS_ROOT = process.env.NSIS_ROOT || NSIS_PKG
+const RELEASE = resolve(SHELL_ROOT, 'release')
+// 版本号与 package.json 保持单一来源，避免发版时漏改。
+const VERSION = JSON.parse(readFileSync(join(SHELL_ROOT, 'package.json'), 'utf8')).version
+const ARCHS = process.argv[2] ? [process.argv[2]] : ['x64', 'arm64']
+
+function fail(msg) { process.stderr.write(`[build-win] ERROR: ${msg}\n`); process.exit(1) }
+function log(msg) { process.stdout.write(`[build-win] ${msg}\n`) }
+
+// 定位 makensis：优先 NSIS_ROOT 解包路径，其次 PATH
+let makensis = process.env.MAKENSIS || ''
+if (!makensis) {
+  const candidate = join(NSIS_ROOT, 'root', 'usr', 'bin', 'makensis')
+  if (existsSync(candidate)) makensis = candidate
+}
+if (!makensis) {
+  const which = spawnSync('which', ['makensis'], { encoding: 'utf8' })
+  if (which.status === 0) makensis = which.stdout.trim()
+}
+if (!makensis || !existsSync(makensis)) {
+  fail(`找不到 makensis。请先准备解包的 nsis：\n` +
+    `  mkdir -p .scratch/nsis-pkg && cd .scratch/nsis-pkg\n` +
+    `  apt-get download nsis nsis-common && dpkg-deb -x nsis_*.deb root && dpkg-deb -x nsis-common_*.deb rootc`)
+}
+
+// NSISDIR 必须指向含 Stubs/Plugins/Include 的 share/nsis
+let nsisShare = process.env.NSISDIR || ''
+if (!nsisShare) {
+  const candidate = join(NSIS_ROOT, 'rootc', 'usr', 'share', 'nsis')
+  if (existsSync(candidate)) nsisShare = candidate
+}
+if (!nsisShare || !existsSync(join(nsisShare, 'Stubs'))) {
+  fail(`找不到 NSIS stubs（NSISDIR）。期望目录：${nsisShare}`)
+}
+
+mkdirSync(RELEASE, { recursive: true })
+
+// 要随包安装的文件（壳代码，不含运行时）
+const COPY_ITEMS = [
+  'src', 'renderer', 'tools', 'config.json', 'launcher.bat',
+  'resources/win/app.ico',
+]
+
+for (const arch of ARCHS) {
+  if (!['x64', 'arm64'].includes(arch)) fail(`未知架构：${arch}`)
+  const staging = join(SCRATCH, `stage-${arch}`)
+  rmSync(staging, { recursive: true, force: true })
+  mkdirSync(staging, { recursive: true })
+
+  for (const item of COPY_ITEMS) {
+    const src = join(SHELL_ROOT, item)
+    const dst = join(staging, item)
+    if (!existsSync(src)) fail(`缺少要打包的文件：${item}`)
+    mkdirSync(dirname(dst), { recursive: true })
+    cpSync(src, dst, { recursive: true })
+  }
+  // 固定架构标记：bootstrap.ps1 优先读它，避免 WoW64 下自动检测选错架构。
+  const { writeFileSync } = await import('node:fs')
+  writeFileSync(join(staging, '.arch'), arch + '\n', 'utf8')
+
+  const outName = `dsh-deepin-shell-${VERSION}-win-${arch}-setup.exe`
+  const outPath = join(RELEASE, outName)
+  const nsi = join(SHELL_ROOT, 'tools', 'installer.nsi')
+
+  log(`编译 ${arch} → ${outName}`)
+  const res = spawnSync(makensis, [
+    `-DSTAGING=${staging.replaceAll('\\', '/')}`,
+    `-DOUTFILE=${outPath.replaceAll('\\', '/')}`,
+    nsi,
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, NSISDIR: nsisShare },
+    cwd: staging,
+  })
+  if (res.stdout) process.stdout.write(res.stdout)
+  if (res.stderr) process.stderr.write(res.stderr)
+  if (res.status !== 0) fail(`makensis 编译 ${arch} 失败（退出码 ${res.status}）`)
+  if (!existsSync(outPath)) fail(`makensis 未产出 ${outPath}`)
+  log(`✔ ${outName} (${(statSync(outPath).size / 1024).toFixed(0)} KB)`)
+}
+
+log('全部完成。产物在 release/ 目录。')

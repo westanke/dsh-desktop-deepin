@@ -15,6 +15,7 @@
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
+import { userConfigPath } from './platform.js'
 
 /** 需要展开 `~` 并把相对路径锚定到壳根目录的字段路径。 */
 export const PATH_FIELDS = [
@@ -115,13 +116,15 @@ export function expandPaths(config, { home = homedir(), shellRoot } = {}) {
  * @param {string} [options.globalConfig] - 全局配置路径，默认 <shellRoot>/config.json
  * @param {string} [options.userConfig] - 用户覆盖份路径
  * @param {string} [options.home] - home 目录
+ * @param {string} [options.platform] - 平台（默认 process.platform；测试可注入）
+ * @param {Record<string, string|undefined>} [options.env] - 环境变量（默认 process.env）
  * @returns {object} 展开后的配置（不含注释字段）
  */
-export function loadConfig({ shellRoot, globalConfig, userConfig, home = homedir() }) {
+export function loadConfig({ shellRoot, globalConfig, userConfig, home = homedir(), platform = process.platform, env = process.env }) {
   const globalPath = globalConfig ?? join(shellRoot, 'config.json')
   const globalRaw = JSON.parse(readFileSync(globalPath, 'utf8'))
   let overlay = {}
-  const userPath = userConfig ?? join(home, '.config', 'dsh-deepin-shell', 'config.json')
+  const userPath = userConfig ?? userConfigPath(home, env, platform)
   try {
     overlay = JSON.parse(readFileSync(userPath, 'utf8'))
   } catch {
@@ -131,7 +134,7 @@ export function loadConfig({ shellRoot, globalConfig, userConfig, home = homedir
   return expandPaths(merged, { home, shellRoot })
 }
 
-/** 默认的每用户覆盖份路径。 */
-export function defaultUserConfigPath(home = homedir()) {
-  return join(home, '.config', 'dsh-deepin-shell', 'config.json')
+/** 默认的每用户覆盖份路径（平台相关）。 */
+export function defaultUserConfigPath(home = homedir(), platform = process.platform, env = process.env) {
+  return userConfigPath(home, env, platform)
 }

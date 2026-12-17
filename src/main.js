@@ -17,11 +17,11 @@
 import { app, BrowserWindow, dialog, Menu, Notification, ipcMain, nativeTheme, protocol, shell, Tray } from 'electron'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 
 import { loadConfig } from './config.js'
-import { resolveTimezone, resolveDirectoryPicker, pickTerminal } from './platform.js'
+import { resolveTimezone, resolveDirectoryPicker, pickTerminal, pathDelimiter, runtimeDir, isWindows } from './platform.js'
 import { detectKernel, detectRuntime, NODE_MIN, ELECTRON_MIN, kernelBinFromDsh } from './runtime-detect.js'
 import { buildKernelArgs, buildKernelEnv } from './kernel-args.js'
 import { KernelProcess, findFreePort } from './kernel-process.js'
@@ -43,6 +43,11 @@ import {
 } from './task-events.js'
 import { randomUUID } from 'node:crypto'
 import { checkForUpdate, downloadDeb, buildInstallMessage } from './update.js'
+import { spawnSync } from 'node:child_process'
+import {
+  fetchLatestKernelVersion, isKernelUpdateAvailable, parseKernelVersion,
+  kernelUpdateMessage, kernelUpToDateMessage, kernelCheckFailedMessage, kernelUpdatedMessage,
+} from './kernel-update.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SHELL_ROOT = join(__dirname, '..')
@@ -226,10 +231,18 @@ function resolveKernelBinPath(dshPath) {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate
   }
-  // 从安装包的 lib/bin.js 约定兜底。
-  const known = join(homedir(), '.dsh-desktop', 'runtime', 'node-v24.24.0-linux-x64',
-    'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
-  if (existsSync(known)) return known
+  // 从私有运行时的 lib/bin.js 约定兜底（Linux/Windows 落点由 platform 决定）。
+  const runtime = runtimeDir(homedir(), process.env)
+  try {
+    for (const dir of readdirSync(runtime).sort().reverse()) {
+      if (!/^node-v/.test(dir)) continue
+      const known = join(runtime, dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+      if (existsSync(known)) return known
+      // Windows：npm 全局装在 <runtime>\npm-global\node_modules\@deepseek-ai\dsh
+      const knownWin = join(runtime, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+      if (existsSync(knownWin)) return knownWin
+    }
+  } catch { /* 目录不存在时忽略，走下面的报错 */ }
   throw new Error(`无法定位内核入口 lib/bin.js（dsh=${dshPath}）`)
 }
 
@@ -263,7 +276,8 @@ async function launchKernel() {
   }
   // Node/Electron 不达标只警告：系统内核模式下 nodeBinDir 可能已给出可用 node。
   const nodeBin = config.launcher?.nodeBinDir
-  const nodePath = nodeBin ? join(nodeBin, 'node') : (nodeCheck.path ?? 'node')
+  const nodeExe = isWindows() ? 'node.exe' : 'node'
+  const nodePath = nodeBin ? join(nodeBin, nodeExe) : (nodeCheck.path ?? nodeExe)
 
   const userDataDir = config.launcher?.userDataDir ?? join(homedir(), '.local', 'share', 'dsh-deepin-shell', 'data-shell')
   mkdirSync(userDataDir, { recursive: true })
@@ -288,6 +302,7 @@ async function launchKernel() {
     telemetryMode: config.launcher?.telemetryMode ?? 'DISABLED',
     tz,
     nodeBinDir: config.launcher?.nodeBinDir ?? undefined,
+    pathDelimiter: pathDelimiter(),
   })
 
   const kp = new KernelProcess()
@@ -582,7 +597,7 @@ async function checkForUpdates() {
   let found
   try {
     found = await checkForUpdate({
-      providers, owner, repo, current, arch: process.arch,
+      providers, owner, repo, current, arch: process.arch, platform: process.platform,
     })
   } catch (error) {
     await dialog.showMessageBox({
@@ -609,8 +624,11 @@ async function checkForUpdates() {
   })
   if (answer.response !== 0) return
 
+  const win = isWindows()
   try {
-    const rawDir = updates.downloadDir || '~/.dsh-desktop/updates'
+    const rawDir = updates.downloadDir || (win
+      ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'dsh-deepin-shell', 'updates')
+      : '~/.dsh-desktop/updates')
     const destDir = rawDir === '~' || rawDir === '~/.dsh-desktop/updates'
       ? join(homedir(), '.dsh-desktop', 'updates')
       : (rawDir.startsWith('~/') ? join(homedir(), rawDir.slice(2)) : rawDir)
@@ -624,19 +642,112 @@ async function checkForUpdates() {
     await dialog.showMessageBox({
       type: 'info',
       title: '下载完成',
-      message: buildInstallMessage({ version: found.version, debPath: path, provider: found.provider }),
+      message: buildInstallMessage({ version: found.version, debPath: path, provider: found.provider, platform: process.platform }),
       buttons: ['好的'],
     })
-    // 给出可直接打开终端的路子：复制命令到剪贴板，用户粘到终端即可。
+    // 给出可直接打开/执行的路子：复制命令到剪贴板。
     try {
       const { clipboard } = await import('electron')
-      clipboard.writeText(`sudo apt install ./${path}`)
+      clipboard.writeText(win ? `"${path}"` : `sudo apt install ./${path}`)
     } catch { /* 剪贴板不可用时忽略，命令已在提示里给出 */ }
   } catch (error) {
     await dialog.showMessageBox({
       type: 'warning', title: '下载失败',
-      message: `新版 deb 下载失败：${String(error?.message ?? error)}\n\n你可以稍后从项目 Release 页手动下载。`,
+      message: `新版${win ? '安装包' : ' deb'}下载失败：${String(error?.message ?? error)}\n\n你可以稍后从项目 Release 页手动下载。`,
       buttons: ['好'],
+    })
+  }
+}
+
+/** 重新读取配置（更新内核后重载路径用）。 */
+function reloadConfig() {
+  return loadConfig({ shellRoot: SHELL_ROOT, home: homedir() })
+}
+
+/** 取当前已装内核的版本串（探测失败返回 null）。 */
+function localKernelVersion() {
+  try {
+    const check = detectKernel({
+      systemDsh: config.launcher?.systemDsh ?? '',
+      nodeBinDir: config.launcher?.nodeBinDir ?? '',
+    })
+    return check.ok && check.version ? String(check.version).trim() : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 「检查内核更新」：对比国内源上的 @deepseek-ai/dsh 最新版。
+ * 与 checkForUpdates（壳自身 deb/exe）完全独立。发现新版→弹窗征询→同意后
+ * 用国内源下载安装（停内核避免占用）→重载配置→重启内核使新版生效。
+ * 只在用户点击时联网，不做后台轮询。
+ */
+async function checkKernelUpdate() {
+  const current = localKernelVersion()
+  if (!current) {
+    await dialog.showMessageBox({
+      type: 'warning', title: '检查内核更新',
+      message: '未找到可运行的 dsh 内核，无法检查版本。请先启动一次内核或运行运行时自举。',
+      buttons: ['好'],
+    })
+    return
+  }
+  const result = await fetchLatestKernelVersion()
+  if (!result.version) {
+    await dialog.showMessageBox({
+      type: 'warning', title: '检查内核更新',
+      message: kernelCheckFailedMessage(result.error), buttons: ['好'],
+    })
+    return
+  }
+  const latest = result.version
+  if (!isKernelUpdateAvailable(latest, current)) {
+    await dialog.showMessageBox({
+      type: 'info', title: '检查内核更新',
+      message: kernelUpToDateMessage(current), buttons: ['好的'],
+    })
+    return
+  }
+
+  const answer = await dialog.showMessageBox({
+    type: 'info', title: '发现内核新版本',
+    message: kernelUpdateMessage({ current, latest }),
+    buttons: ['更新', '稍后'], defaultId: 0, cancelId: 1,
+  })
+  if (answer.response !== 0) return
+
+  // 停当前内核，避免 Windows 上文件被占用、Linux 上旧进程继续占用端口。
+  stage('正在更新内核…')
+  try { if (kernel) await kernel.stop() } catch { /* 停止失败也继续尝试更新 */ }
+  const win = isWindows()
+  const script = win
+    ? join(SHELL_ROOT, 'tools', 'bootstrap.ps1')
+    : join(SHELL_ROOT, 'tools', 'bootstrap.sh')
+  const args = win
+    ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'update-dsh']
+    : [script, 'update-dsh']
+  const cmd = win ? 'powershell.exe' : 'bash'
+  let rc = 1
+  try {
+    rc = spawnSync(cmd, args, { cwd: SHELL_ROOT, stdio: 'inherit', env: process.env }).status ?? 1
+  } catch (error) {
+    showError(`启动内核更新失败：${String(error?.message ?? error)}`)
+  }
+  if (rc !== 0) {
+    await dialog.showMessageBox({
+      type: 'warning', title: '内核更新失败',
+      message: '内核更新未成功，请检查网络后重试。原内核将尝试重新启动。', buttons: ['好'],
+    })
+  } else {
+    try { config = reloadConfig() } catch { /* 继续用旧配置重启 */ }
+  }
+  // 无论更新成功与否都尝试把内核拉起来，避免用户停在无内核状态。
+  if (!shuttingDown) launchKernel().catch((error) => showError(String(error?.message ?? error)))
+  if (rc === 0) {
+    await dialog.showMessageBox({
+      type: 'info', title: '内核已更新',
+      message: kernelUpdatedMessage(latest), buttons: ['好的'],
     })
   }
 }
@@ -645,6 +756,7 @@ function installAppMenu() {
   const template = buildAppMenuTemplate({ platform: process.platform, appName: 'DeepSeek Harness' }, {
     showAbout: () => app.showAboutPanel(),
     checkUpdate: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) },
+    checkKernelUpdate: () => { checkKernelUpdate().catch((error) => showError(String(error?.message ?? error))) },
     quit: () => { shuttingDown = true; app.quit() },
     reload: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload() },
     toggleDevTools: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.toggleDevTools() },
@@ -663,6 +775,7 @@ function buildTray() {
       } },
       { type: 'separator' },
       { label: '检查更新', click: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) } },
+      { label: '检查内核更新', click: () => { checkKernelUpdate().catch((error) => showError(String(error?.message ?? error))) } },
       { label: '重新加载', click: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload() } },
       { label: '退出', click: () => { shuttingDown = true; app.quit() } },
     ])
@@ -698,7 +811,7 @@ function wireIpc() {
 
   // 反馈问卷的 device_info（不读取任何密钥/凭据，只给环境描述）。
   ipcMain.handle('shell:device-info', () => {
-    return `desktop=${process.platform};arch=${process.arch};shell=dsh-deepin-shell/1.0.0`
+    return `desktop=${process.platform};arch=${process.arch};shell=dsh-deepin-shell/1.1.0`
   })
 
   // 桌面 onboarding 只问“有没有密钥”，这里不读取值；用内核 home 下凭据文件是否存在近似判断。
@@ -714,7 +827,7 @@ function wireIpc() {
 
 app.whenReady().then(() => {
   try {
-    config = loadConfig({ shellRoot: SHELL_ROOT, home: homedir() })
+    config = reloadConfig()
   } catch (error) {
     showError(`配置读取失败：${error.message}`)
     return

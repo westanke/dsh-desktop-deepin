@@ -23,6 +23,7 @@ export function buildAppMenuTemplate({ platform, appName }, actions) {
         { label: `关于 ${appName}`, click: actions.showAbout },
         { type: 'separator' },
         { label: '检查更新', click: actions.checkUpdate },
+        { label: '检查内核更新', click: actions.checkKernelUpdate },
         { type: 'separator' },
         { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: actions.reload },
         {

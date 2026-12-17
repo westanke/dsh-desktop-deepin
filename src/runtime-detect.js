@@ -14,7 +14,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { which } from './platform.js'
+import { which, pathDelimiter, isWindows, exeSuffix } from './platform.js'
 
 export const NODE_MIN = Object.freeze({ major: 22, minor: 24, patch: 0 })
 export const ELECTRON_MIN = Object.freeze({ major: 33, minor: 0, patch: 0 })
@@ -82,7 +82,7 @@ export function detectRuntime({ configured = '', names = [], min, read = readVer
  * 而 pnpm / npm 全局安装的内核常落在 ~/.local/bin 或私有 runtime 下；只靠 PATH
  * 会误报“未找到内核”。目录存在性逐个校验，缺的不算命中。
  */
-export function kernelSearchDirs(home = homedir(), nodeBinDir = '') {
+export function kernelSearchDirs(home = homedir(), nodeBinDir = '', platform = process.platform, env = process.env) {
   const runtimeDir = join(home, '.dsh-desktop', 'runtime')
   const dirs = [
     nodeBinDir,
@@ -92,10 +92,23 @@ export function kernelSearchDirs(home = homedir(), nodeBinDir = '') {
     '/usr/local/bin',
     '/usr/bin',
   ]
+  if (isWindows(platform)) {
+    const appData = env.APPDATA || join(home, 'AppData', 'Roaming')
+    const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+    dirs.push(
+      join(appData, 'npm'),                       // npm 全局 bin（Windows 上 .cmd 在这）
+      join(localAppData, 'dsh-deepin-shell', 'runtime', 'npm-global', 'bin'),
+      join(runtimeDir, 'npm-global'),
+    )
+  }
   if (existsSync(runtimeDir)) {
     try {
       for (const name of readdirSync(runtimeDir).sort().reverse()) {
-        if (/^node-/.test(name)) dirs.push(join(runtimeDir, name, 'bin'))
+        if (/^node-/.test(name)) {
+          dirs.push(join(runtimeDir, name, 'bin'))
+          // Windows node zip 解压后 bin 内容在根，不在 bin/ 子目录。
+          if (isWindows(platform)) dirs.push(join(runtimeDir, name))
+        }
       }
     } catch { /* 目录不可读时忽略，仍搜上面的固定位置 */ }
   }
@@ -103,13 +116,18 @@ export function kernelSearchDirs(home = homedir(), nodeBinDir = '') {
 }
 
 /** detectKernel 的默认查找：PATH（含 nodeBinDir）优先，再兜底常见目录。 */
-function defaultDshFind(nodeBinDir, home) {
+function defaultDshFind(nodeBinDir, home, platform) {
+  const delim = pathDelimiter(platform)
   return (name) => {
-    const fromPath = which(name, [nodeBinDir, process.env.PATH].filter(Boolean).join(':'))
+    const fromPath = which(name, [nodeBinDir, process.env.PATH].filter(Boolean).join(delim), platform)
     if (fromPath) return fromPath
-    for (const dir of kernelSearchDirs(home, nodeBinDir)) {
-      const candidate = join(dir, name)
-      if (existsSync(candidate)) return candidate
+    // Windows 上 dsh 可能是 dsh.cmd / dsh.exe，逐个后缀找。
+    const exts = isWindows(platform) ? ['', '.cmd', '.exe', '.bat'] : ['']
+    for (const dir of kernelSearchDirs(home, nodeBinDir, platform)) {
+      for (const ext of exts) {
+        const candidate = join(dir, name + ext)
+        if (existsSync(candidate)) return candidate
+      }
     }
     return null
   }
@@ -129,12 +147,14 @@ export function detectKernel({
   find,
   read,
   home = homedir(),
+  platform = process.platform,
 } = {}) {
-  const locate = find ?? defaultDshFind(nodeBinDir, home)
+  const locate = find ?? defaultDshFind(nodeBinDir, home, platform)
   // 默认 reader 必须把 nodeBinDir 注入 PATH，否则 clean PATH 下软链脚本
   // （#!/usr/bin/env node）因找不到 node 而误报 not-runnable。
+  const delim = pathDelimiter(platform)
   const versionReader = read ?? ((bin) => readVersion(
-    bin, ['--version'], [nodeBinDir, process.env.PATH].filter(Boolean).join(':'),
+    bin, ['--version'], [nodeBinDir, process.env.PATH].filter(Boolean).join(delim),
   ))
   let path = null
   let configuredMissing = false
@@ -167,5 +187,7 @@ export function kernelBinFromDsh(dshPath) {
   return [
     join(dshPath, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
     join(dshPath, '..', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    // Windows npm 全局装到 <prefix>\dsh.cmd，包在 <prefix>\node_modules\@deepseek-ai\dsh
+    join(dshPath, '..', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
   ]
 }
