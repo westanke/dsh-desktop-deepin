@@ -196,15 +196,19 @@ export const DIALOG_CANDIDATES = Object.freeze(['zenity', 'kdialog'])
 export function resolveDirectoryPicker({ configured = 'auto', lookup = (name) => which(name), platform = process.platform }) {
   if (configured === 'native') return 'native'
   if (configured === 'browse') return 'browse'
-  // Windows 上 DSH 官方的 dsh-host-directory-picker-auto 会自行探测并选 native 后端，
-  // 它的浏览器半部同时占满三个 directoryFlow 槽位（侧栏「+ 添加工作区」依赖这些槽位）。
-  // 若这里降级为 browse 并在 patch 里禁用 auto，反而把占槽的浏览器半部一起禁掉，
-  // 导致「添加工作区」入口消失（issue IL3QIA）。所以 Windows 的 auto 保持 native：
-  // 不输出禁用 patch，让官方 auto 行原样工作。
-  if (isWindows(platform)) return 'native'
-  // Linux/UOS auto：有任一原生工具就走原生，否则降级浏览。
-  const hasNative = DIALOG_CANDIDATES.some((name) => lookup(name) !== null)
-  return hasNative ? 'native' : 'browse'
+  // auto 一律保持 native（=不输出禁用 patch，让官方 auto 行原样工作）。
+  //
+  // DSH 官方的 dsh-host-directory-picker-auto 会自行按平台探测：本地有 zenity/kdialog
+  // 选 native、远程/无原生工具选 browse，且它的浏览器半部**始终**占满三个 directoryFlow
+  // 槽位（侧栏「+ 添加工作区」依赖这些槽位）。一旦我们用 patch 禁用 auto 行，连占槽的
+  // 浏览器半部一起禁掉，「添加工作区」入口就消失（issue IL3QIA 的 Windows 案例）。
+  //
+  // 此前 Linux/UOS 分支在「无 zenity/kdialog」时返回 browse 并禁用 auto —— UOS 恰好
+  // 两者都没有，于是也踩了同一个坑：没有「添加工作区」。其实官方 auto 在无原生工具时
+  // 自己就会选 browse 交互，根本不需要我们禁用它。所有平台统一不干预。
+  void lookup
+  void platform
+  return 'native'
 }
 
 /**

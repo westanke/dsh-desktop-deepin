@@ -71,14 +71,15 @@ test('终端降级顺序', () => {
   assert.equal(pickTerminal(['deepin-terminal', 'gnome-terminal'], (n) => n === 'gnome-terminal' ? '/usr/bin/gnome-terminal' : null), 'gnome-terminal')
   assert.equal(pickTerminal(['a', 'b'], () => null), null)
 })
-test('目录选择器 auto 降级', () => {
+test('目录选择器 auto 一律不干预官方 picker（所有平台保持 native=不禁用）', () => {
   assert.equal(resolveDirectoryPicker({ configured: 'browse', lookup: () => '/x' }), 'browse')
   assert.equal(resolveDirectoryPicker({ configured: 'native', lookup: () => null }), 'native')
-  assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: () => null }), 'browse')
+  // 显式 browse 仅当用户强制；auto 一律 native（不输出禁用 patch）以保留官方 picker 占槽
+  assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: () => null }), 'native')
   assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: (n) => n === 'zenity' ? '/usr/bin/zenity' : null }), 'native')
-  // Windows auto 必须保持 native，保留官方 auto picker 占 directoryFlow 槽位（issue IL3QIA）
+  // UOS 无 zenity/kdialog 也必须 native —— 否则禁用官方 auto 导致「添加工作区」消失
+  assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: () => null, platform: 'linux' }), 'native')
   assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: () => null, platform: 'win32' }), 'native')
-  // 显式 browse 仍尊重用户选择
   assert.equal(resolveDirectoryPicker({ configured: 'browse', lookup: () => null, platform: 'win32' }), 'browse')
 })
 

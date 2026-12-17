@@ -184,7 +184,7 @@ test('续三问题一：根 package.json 声明 type/module/main，launcher 传 
   assert.ok(b.includes("type: 'module'"), '消除 MODULE_TYPELESS 警告')
   assert.ok(b.includes("main: 'src/main.js'"), '声明 Electron 入口')
   const lj = read('../tools/launch.js')
-  assert.ok(lj.includes('IS_WIN ? SHELL_ROOT : MAIN_ENTRY'), 'Windows 传 app 目录而非入口文件')
+  assert.ok(lj.includes('const appPath = SHELL_ROOT'), '所有平台传 app 目录（含 UOS，修 v45.3.0）')
 })
 
 test('续三问题二：主进程单实例锁 + 独立 userData，消除缓存争用', () => {

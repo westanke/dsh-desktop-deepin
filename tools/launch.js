@@ -187,10 +187,11 @@ function main() {
 
   // 允许用环境变量给 Electron 追加参数，例如 --no-sandbox / --disable-gpu。
   const extraArgs = (process.env.DSH_ELECTRON_ARGS || '').split(/\s+/).filter(Boolean)
-  // Electron app path：Windows 传 SHELL_ROOT 目录（Electron 读根 package.json 的
-  // main/type/version，app.getVersion() 才是真实壳版本，见 issue IL3QIA 续三问题一）；
-  // 非 Windows 保持传 main.js 入口文件的原行为（Linux/UOS 无版本误读问题，避免回归）。
-  const appPath = IS_WIN ? SHELL_ROOT : MAIN_ENTRY
+  // Electron app path：所有平台都传 SHELL_ROOT 目录（Electron 读根 package.json 的
+  // main/type/version，app.getVersion() 才是真实壳版本）。此前 Linux/UOS 传 MAIN_ENTRY
+  // 导致 appPath 落在 src/、读不到根 package.json → 检查更新显示 v45.3.0（Electron 版本），
+  // 与 Windows 续三问题一同根因，一并修复。
+  const appPath = SHELL_ROOT
   const args = [...extraArgs, appPath]
   const env = { ...process.env }
   if (config.launcher?.nodeBinDir && !env.PATH?.startsWith(config.launcher.nodeBinDir)) {
