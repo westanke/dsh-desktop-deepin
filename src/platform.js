@@ -193,10 +193,16 @@ export const DIALOG_CANDIDATES = Object.freeze(['zenity', 'kdialog'])
  * @param {(name: string) => string | null} [options.lookup]
  * @returns {'native' | 'browse'} 最终策略
  */
-export function resolveDirectoryPicker({ configured = 'auto', lookup = (name) => which(name) }) {
+export function resolveDirectoryPicker({ configured = 'auto', lookup = (name) => which(name), platform = process.platform }) {
   if (configured === 'native') return 'native'
   if (configured === 'browse') return 'browse'
-  // auto：有任一原生工具就走原生，否则降级浏览。
+  // Windows 上 DSH 官方的 dsh-host-directory-picker-auto 会自行探测并选 native 后端，
+  // 它的浏览器半部同时占满三个 directoryFlow 槽位（侧栏「+ 添加工作区」依赖这些槽位）。
+  // 若这里降级为 browse 并在 patch 里禁用 auto，反而把占槽的浏览器半部一起禁掉，
+  // 导致「添加工作区」入口消失（issue IL3QIA）。所以 Windows 的 auto 保持 native：
+  // 不输出禁用 patch，让官方 auto 行原样工作。
+  if (isWindows(platform)) return 'native'
+  // Linux/UOS auto：有任一原生工具就走原生，否则降级浏览。
   const hasNative = DIALOG_CANDIDATES.some((name) => lookup(name) !== null)
   return hasNative ? 'native' : 'browse'
 }

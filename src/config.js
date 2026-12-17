@@ -17,6 +17,20 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { userConfigPath } from './platform.js'
 
+/**
+ * 读 JSON 文本并去掉 UTF-8 BOM。
+ *
+ * Windows 上 bootstrap.ps1（PowerShell 5.1）用 `Set-Content -Encoding UTF8`
+ * 写回用户配置，那个编码会带 BOM（EF BB BF）。Node 的 JSON.parse 不认 BOM，
+ * 首字符 U+FEFF 会直接抛 "Unexpected token"，导致下次启动读配置全线崩溃。
+ * 全局份、用户份都要过这道去 BOM。
+ */
+function readJsonNoBom(filePath) {
+  let text = readFileSync(filePath, 'utf8')
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
+  return JSON.parse(text)
+}
+
 /** 需要展开 `~` 并把相对路径锚定到壳根目录的字段路径。 */
 export const PATH_FIELDS = [
   'launcher.electron',
@@ -122,11 +136,11 @@ export function expandPaths(config, { home = homedir(), shellRoot } = {}) {
  */
 export function loadConfig({ shellRoot, globalConfig, userConfig, home = homedir(), platform = process.platform, env = process.env }) {
   const globalPath = globalConfig ?? join(shellRoot, 'config.json')
-  const globalRaw = JSON.parse(readFileSync(globalPath, 'utf8'))
+  const globalRaw = readJsonNoBom(globalPath)
   let overlay = {}
   const userPath = userConfig ?? userConfigPath(home, env, platform)
   try {
-    overlay = JSON.parse(readFileSync(userPath, 'utf8'))
+    overlay = readJsonNoBom(userPath)
   } catch {
     // 用户覆盖份不存在是正常的首次启动状态。
   }

@@ -1,6 +1,9 @@
 /** 核心纯逻辑单测：零依赖，node --test 直接跑。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { redact, LogBuffer } from '../src/log-redact.js'
 import { getPath, setPath, stripComments, expandPath, mergeConfig } from '../src/config.js'
@@ -73,6 +76,10 @@ test('目录选择器 auto 降级', () => {
   assert.equal(resolveDirectoryPicker({ configured: 'native', lookup: () => null }), 'native')
   assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: () => null }), 'browse')
   assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: (n) => n === 'zenity' ? '/usr/bin/zenity' : null }), 'native')
+  // Windows auto 必须保持 native，保留官方 auto picker 占 directoryFlow 槽位（issue IL3QIA）
+  assert.equal(resolveDirectoryPicker({ configured: 'auto', lookup: () => null, platform: 'win32' }), 'native')
+  // 显式 browse 仍尊重用户选择
+  assert.equal(resolveDirectoryPicker({ configured: 'browse', lookup: () => null, platform: 'win32' }), 'browse')
 })
 
 // ---- 内核参数与 token ----
@@ -156,7 +163,23 @@ test('浏览模式成对插入后端与 surface', () => {
   for (const entry of BROWSE_PAIR) assert.ok(yaml.includes(entry.name))
 })
 test('原生模式不写 patch', () => {
-  assert.equal(buildShellPatch({ strategy: 'native' }).includes('directory-picker'), false)
+  const yaml = buildShellPatch({ strategy: 'native', documentsDirectory: 'C:\\data\\workspaces' })
+  assert.equal(yaml.includes('directory-picker'), false, 'native 不禁用官方 auto picker')
+  assert.ok(yaml.includes('workspace-controller'), 'native 仍保留 documentsDirectory（默认工作区）')
+})
+test('Windows 插件脚本用内核 plugin add 注册进 profile 且含 workbuddy（issue IL3QIA）', () => {
+  const p = readFileSync(new URL('../tools/install-plugins.ps1', import.meta.url), 'utf8')
+  assert.ok(p.includes("'dsh-connect-workbuddy'"), '默认清单含 workbuddy')
+  assert.ok(p.includes('plugin --profile web add'), '用内核 plugin add 而非 npm -g')
+  assert.ok(p.includes('plugin --profile web list'), '已装检测用 plugin list')
+  assert.ok(!p.includes('install -g $pkg'), '不得再用 npm install -g 装插件')
+})
+test('documentsDirectory 注入到 workspace-controller 且 Windows 路径加引号', () => {
+  const yaml = buildShellPatch({ strategy: 'browse', documentsDirectory: 'C:\\Users\\Admin\\workspaces' })
+  assert.ok(yaml.includes("'@deepseek-ai/dsh-api-workspace-controller'"), '应含 workspace-controller entry')
+  assert.ok(yaml.includes("'documentsDirectory': 'C:\\Users\\Admin\\workspaces'"), 'Windows 路径必须加引号')
+  // 纯数字 config 仍裸值（maxLines 是 number）
+  assert.ok(yaml.includes("'maxLines': 1500"), 'maxLines 保持裸数字')
 })
 
 // ---- 右键菜单 ----
@@ -335,6 +358,17 @@ test('图标：单一 SVG 源 + 多尺寸 PNG 路径', () => {
   assert.ok(trayIconPath()?.endsWith('icon-32.png'))
   assert.ok(windowIconPath()?.endsWith('icon-256.png'))
   assert.equal(DESKTOP_ICON_NAME, 'dsh-deepin-shell')
+})
+test('Windows 托盘/窗口图标回退到 app.ico（pkg 只带 ico，不带 png/svg）', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'icon-win-'))
+  mkdirSync(join(tmp, 'win'), { recursive: true })
+  const ico = join(tmp, 'win', 'app.ico')
+  writeFileSync(ico, 'fake-ico')
+  // win32 且无 png/svg → 回退 app.ico
+  assert.equal(resolveIconPath(32, 'win32', tmp), ico)
+  assert.equal(resolveIconPath(256, 'win32', tmp), ico)
+  // 非 win32 无 png/svg → null（Linux 靠系统图标主题，不硬塞 ico）
+  assert.equal(resolveIconPath(32, 'linux', tmp), null)
 })
 
 // ---- 协议 ----

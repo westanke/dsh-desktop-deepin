@@ -9,7 +9,10 @@ SetCompressor /SOLID lzma
 
 !define APP_NAME  "DeepSeek Harness"
 !define APP_ID    "dsh-deepin-shell"
-!define APP_VER   "1.1.0"
+; 版本由 build-windows.mjs 从 package.json 读取后用 -DAPP_VER 传入；此处仅在手工编译时兜底。
+!ifndef APP_VER
+!define APP_VER   "1.1.1"
+!endif
 !define APP_PUBLISHER "westanke"
 
 Name "${APP_NAME}"
@@ -44,10 +47,12 @@ Section "Install (required)" SEC_MAIN
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; 桌面与开始菜单快捷方式，指向 launcher.bat（它在缺 node 时先自举再启动）
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\launcher.bat" "" "$INSTDIR\resources\win\app.ico" 0
+  ; 桌面与开始菜单快捷方式指向 launcher.vbs 静默入口（续四问题一）：
+  ; wscript 承载、健康启动全程无黑框，仅失败弹错误框；诊断用 launcher.bat --console。
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\launcher.vbs" "" "$INSTDIR\resources\win\app.ico" 0
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\launcher.bat" "" "$INSTDIR\resources\win\app.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\launcher.vbs" "" "$INSTDIR\resources\win\app.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\诊断控制台.lnk" "$INSTDIR\launcher.vbs" "console" "$INSTDIR\resources\win\app.ico" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\resources\win\app.ico" 0
 
   ; 安装末尾后台预下载运行时（国内源、静默、失败不阻断启动）。
@@ -72,6 +77,10 @@ Section "Uninstall"
   Delete "$LOCALAPPDATA\dsh-deepin-shell\bootstrap.log"
   Delete "$LOCALAPPDATA\dsh-deepin-shell\plugins.log"
   Delete "$LOCALAPPDATA\dsh-deepin-shell\.bootstrap-ok"
+  ; 统一日志与旧副本（续四问题二）：安装根 dsh.log + 会话标记 + 遗留 bootstrap.log
+  Delete "$INSTDIR\dsh.log"
+  Delete "$INSTDIR\.dsh-log-session"
+  Delete "$INSTDIR\bootstrap.log"
   RMDir "$LOCALAPPDATA\dsh-deepin-shell"
   Delete "$APPDATA\dsh-deepin-shell\config.json.bak-bootstrap"
   Delete "$APPDATA\dsh-deepin-shell\config.json"

@@ -235,6 +235,10 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 | `src/platform.js`（win 分支） | Windows 路径 / PATH 分隔符 / 时区适配 |
 | `tests/core.test.js`、`tests/platform-windows.test.js` | 纯函数与平台适配单元测试 |
 
+> **工程约定与调查**：最高约定见 [`CONSTITUTION.md`](CONSTITUTION.md)（原则 / 约束 / 治理），
+> agent 可执行细节见 [`AGENTS.md`](AGENTS.md)（命令 / 目录地图 / 红线）。历次调查报告放在
+> [`investigations/`](investigations/) 子目录，**不纳入 git 管理**；它们是历史记录，不是当前指令。
+
 ## 14. Windows 安装包（x64 / ARM64）
 
 从 v1.1 起提供真正的 Windows `.exe` 安装包，两个架构：

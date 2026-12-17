@@ -26,6 +26,17 @@ export const BROWSE_PAIR = Object.freeze([
 export const AUTO_PICKER = Object.freeze({ id: 'directory-picker', name: '@deepseek-ai/dsh-host-directory-picker-auto' })
 
 /**
+ * 首次启动时创建默认工作区所依赖的 entry（loader id 稳定，来自包名）。
+ *
+ * 内核 `defaultWorkspaceDirectory()` 在 Windows 上靠 powershell 查「我的文档」、
+ * Linux/UOS 上靠 `xdg-user-dir DOCUMENTS`；这些探测在精简系统/受限账户下会失败，
+ * 于是内核报「无法创建默认工作区，请通过选择工作区选择文件夹」，而 browse 对话框
+ * 在某些版本下点击无响应，用户就卡死在首次启动。给它一个明确的、已存在的目录，
+ * 内核直接在其下建 `<dir>/deepseek-harness/default-workspace`，跳过系统探测。
+ */
+export const WORKSPACE_CONTROLLER = Object.freeze({ id: 'workspace-controller', name: '@deepseek-ai/dsh-api-workspace-controller' })
+
+/**
  * 文档预览分页上限：内核 `dsh-api-workspace-files` 的 maxLines 默认 5000，
  * 一次读 5000 行会让 Markdown 解析 + shiki 着色在主线程卡几百毫秒
  * （Gitee release v0.2.24 实测：5000 行代码 124–157ms、Markdown 368–418ms；
@@ -43,13 +54,22 @@ function quote(value) {
  * 生成补丁条目列表。
  * @param {object} options
  * @param {'native'|'browse'} options.strategy
+ * @param {string} [options.documentsDirectory] - 已存在的绝对路径，作为默认工作区的父目录（见 WORKSPACE_CONTROLLER）。
  * @returns {Array<object>}
  */
-export function buildPatchEntries({ strategy }) {
+export function buildPatchEntries({ strategy, documentsDirectory }) {
   // 无论原生还是浏览模式，都固定文档预览分页（性能补丁）。
   const entries = [
     { id: 'workspace-files', config: { maxLines: String(WORKSPACE_FILES_MAX_LINES) } },
   ]
+  // 固定默认工作区父目录，绕开 Windows powershell / Linux xdg-user-dir 探测失败。
+  if (documentsDirectory) {
+    entries.push({
+      id: WORKSPACE_CONTROLLER.id,
+      name: WORKSPACE_CONTROLLER.name,
+      config: { documentsDirectory },
+    })
+  }
   if (strategy === 'native') return entries
   entries.push(
     { id: AUTO_PICKER.id, name: AUTO_PICKER.name, disabled: true },
@@ -68,7 +88,10 @@ function emitEntry(entry, bullet, indent) {
   if (entry.config !== undefined) {
     push('config:')
     for (const [key, value] of Object.entries(entry.config)) {
-      lines.push(`${indent}  ${quote(key)}: ${value}`)
+      // 纯数字/布尔保持裸值（内核 schema 里 maxLines 等是 number）；其余（含 Windows
+      // 路径的反斜杠、冒号、空格）一律加引号，否则 YAML 解析会截断或报错。
+      const needsQuote = !/^-?\d+$/.test(String(value)) && value !== 'true' && value !== 'false'
+      lines.push(`${indent}  ${quote(key)}: ${needsQuote ? quote(value) : value}`)
     }
   }
   if (entry.insert !== undefined) {
@@ -91,9 +114,10 @@ export function serialisePatch(entries) {
  * 生成完整 shell.patch.yml。始终含文档预览分页补丁；browse 时再含目录选择器成对挂载。
  * @param {object} options
  * @param {'native'|'browse'} options.strategy
+ * @param {string} [options.documentsDirectory] - 已存在的绝对路径，固定默认工作区父目录。
  */
-export function buildShellPatch({ strategy }) {
-  return serialisePatch(buildPatchEntries({ strategy }))
+export function buildShellPatch({ strategy, documentsDirectory }) {
+  return serialisePatch(buildPatchEntries({ strategy, documentsDirectory }))
 }
 
 /** 校验 patch 文本是否成对包含后端与 surface（启动自检 + 单测用）。 */

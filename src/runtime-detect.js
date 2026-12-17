@@ -11,9 +11,9 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { which, pathDelimiter, isWindows, exeSuffix } from './platform.js'
 
 export const NODE_MIN = Object.freeze({ major: 22, minor: 24, patch: 0 })
@@ -47,15 +47,56 @@ export function versionGte(a, b) {
  * pathValue 可注入 PATH：全局装的 dsh 是 `#!/usr/bin/env node` 脚本，桌面
  * 启动器的干净 PATH 里没有 node 时，必须把 nodeBinDir 加进去才跑得通。
  */
-function readVersion(bin, args = ['--version'], pathValue = process.env.PATH) {
+/**
+ * 取 --version 时真正要执行的 {command, args}。
+ *
+ * Windows 上 npm 全局装的 dsh 是 dsh.cmd 批处理脚本。Node ≥22 因 CVE-2024-27980
+ * 禁止 execFileSync 无 shell 直接执行 .cmd/.bat（抛 EINVAL），必须经 cmd.exe /d /s /c。
+ * 抽出成纯函数便于单测，args 只有固定的 ['--version']，无注入面。
+ */
+export function versionExecSpec(bin, args = ['--version'], platform = process.platform, comSpec = 'cmd.exe') {
+  if (isWindows(platform) && /\.(cmd|bat)$/i.test(bin)) {
+    return { command: comSpec, args: ['/d', '/s', '/c', `"${bin}" ${args.join(' ')}`] }
+  }
+  return { command: bin, args }
+}
+
+function readVersion(bin, args = ['--version'], pathValue = process.env.PATH, onError) {
   try {
-    return execFileSync(bin, args, {
+    const spec = versionExecSpec(bin, args)
+    return execFileSync(spec.command, spec.args, {
       encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'],
       env: { ...process.env, PATH: pathValue },
     }).trim()
-  } catch {
+  } catch (error) {
+    onError?.(error)
     return null
   }
+}
+
+/**
+ * 读内核版本。Windows 上 npm 生成的 dsh.cmd 是批处理 shim：
+ * - Node ≥22 禁止无 shell 执行 .cmd（CVE-2024-27980）；
+ * - 即便经 cmd.exe，shim 内部再找 node、引号嵌套仍有真机踩坑（not-runnable）。
+ * 最可靠的一条是绕开 shim，直接用 nodeBinDir 里的 node.exe 执行内核 bin.js，
+ * 完全不经 cmd.exe / shim。kernelBinFromDsh 负责从 dsh.cmd 推到 bin.js。
+ */
+export function readKernelVersion(bin, nodeBinDir, pathValue, onError, platform = process.platform) {
+  if (isWindows(platform) && /\.(cmd|bat)$/i.test(bin)) {
+    const binJs = kernelBinFromDsh(bin).find(candidate => existsSync(candidate))
+    const node = nodeBinDir ? join(nodeBinDir, 'node.exe') : null
+    if (binJs && node && existsSync(node)) {
+      try {
+        return execFileSync(node, [binJs, '--version'], {
+          encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'],
+          env: { ...process.env, PATH: pathValue },
+        }).trim()
+      } catch (error) {
+        onError?.(error)
+      }
+    }
+  }
+  return readVersion(bin, ['--version'], pathValue, onError)
 }
 
 /**
@@ -97,8 +138,10 @@ export function kernelSearchDirs(home = homedir(), nodeBinDir = '', platform = p
     const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
     dirs.push(
       join(appData, 'npm'),                       // npm 全局 bin（Windows 上 .cmd 在这）
+      // bootstrap.ps1 把 dsh 装到 %LOCALAPPDATA%\dsh-deepin-shell\runtime\npm-global\dsh.cmd
+      // （在 prefix 根，不在 bin/ 子目录）。两条都搜：bin/ 兼容 npm 其它布局，根是本仓实际落点。
+      join(localAppData, 'dsh-deepin-shell', 'runtime', 'npm-global'),
       join(localAppData, 'dsh-deepin-shell', 'runtime', 'npm-global', 'bin'),
-      join(runtimeDir, 'npm-global'),
     )
   }
   if (existsSync(runtimeDir)) {
@@ -153,9 +196,11 @@ export function detectKernel({
   // 默认 reader 必须把 nodeBinDir 注入 PATH，否则 clean PATH 下软链脚本
   // （#!/usr/bin/env node）因找不到 node 而误报 not-runnable。
   const delim = pathDelimiter(platform)
-  const versionReader = read ?? ((bin) => readVersion(
-    bin, ['--version'], [nodeBinDir, process.env.PATH].filter(Boolean).join(delim),
-  ))
+  const pathValue = [nodeBinDir, process.env.PATH].filter(Boolean).join(delim)
+  const diag = { versionError: null }
+  const versionReader = read ?? ((bin) => readKernelVersion(bin, nodeBinDir, pathValue, (e) => {
+    diag.versionError = e?.message ?? String(e)
+  }, platform))
   let path = null
   let configuredMissing = false
   if (systemDsh && systemDsh.length > 0) {
@@ -171,7 +216,7 @@ export function detectKernel({
   }
   const version = versionReader(path)
   return version === null
-    ? { path, version: null, ok: false, reason: 'not-runnable', configuredMissing }
+    ? { path, version: null, ok: false, reason: 'not-runnable', configuredMissing, versionError: diag.versionError }
     : { path, version, ok: true, reason: 'ok', configuredMissing }
 }
 
@@ -182,12 +227,25 @@ export function detectKernel({
  */
 export function kernelBinFromDsh(dshPath) {
   if (dshPath.endsWith('lib/bin.js')) return dshPath
-  // npm 全局装的 dsh：真实入口在 ../lib/node_modules/@deepseek-ai/dsh/lib/bin.js
-  // 这里给出一个常见的解析顺序，运行时由调用方 fs.existsSync 校验。
-  return [
-    join(dshPath, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
-    join(dshPath, '..', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
-    // Windows npm 全局装到 <prefix>\dsh.cmd，包在 <prefix>\node_modules\@deepseek-ai\dsh
-    join(dshPath, '..', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
-  ]
+  // dsh 通常是个**软链**（Linux: <prefix>/bin/dsh → ../lib/node_modules/.../bin.js）。
+  // 先把软链解析到真实文件——这是最可靠的一条，直指 lib/bin.js，不依赖任何布局猜测。
+  // 解析失败（软链断/文件不存在）时忽略，继续走下面的路径推导。
+  const candidates = []
+  try {
+    const real = realpathSync(dshPath)
+    if (real.endsWith('lib/bin.js') || real.endsWith('lib\\bin.js')) candidates.push(real)
+  } catch { /* 文件不存在或软链断：走推导候选 */ }
+  // 从 dsh 所在目录推导。dshPath 是**文件名**，必须用 dirname 取目录后再回退一层，
+  // 不能写 join(dshPath, '..', ...) —— 那会把 dsh 这段直接抵消，落在 bin/ 层少一层。
+  const dir = dirname(dshPath)
+  candidates.push(
+    // Linux npm 全局：<prefix>/bin/dsh → <prefix>/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+    join(dir, '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    // Windows npm 全局：<prefix>\dsh.cmd → <prefix>\node_modules\@deepseek-ai\dsh
+    join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    // 兼容旧布局（dsh 位于 prefix 根、包在 lib/node_modules 下）
+    join(dir, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    join(dir, '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+  )
+  return candidates
 }

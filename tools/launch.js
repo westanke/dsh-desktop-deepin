@@ -13,7 +13,7 @@
  * PATH 分隔符为分号；Linux 行为完全不变。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, openSync, closeSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir, platform } from 'node:os'
@@ -21,6 +21,7 @@ import { homedir, platform } from 'node:os'
 import { loadConfig } from '../src/config.js'
 import { ensureKernel } from '../src/kernel-ensure.js'
 import { isWindows, pathDelimiter, runtimeDir } from '../src/platform.js'
+import { initLog, appendLog, logPath, formatLine } from '../src/win-log.js'
 
 const IS_WIN = isWindows(platform())
 const DELIM = pathDelimiter(platform())
@@ -31,8 +32,20 @@ const MAIN_ENTRY = join(SHELL_ROOT, 'src', 'main.js')
 // 与 bootstrap.ps1 / bootstrap.sh 的落点一致（配置里的绝对路径优先，这里只是降级扫描用）。
 const RUNTIME_DIR = runtimeDir(homedir(), process.env, platform())
 
-const log = (...parts) => process.stdout.write(`[dsh-launch] ${parts.join(' ')}\n`)
-const fail = (...parts) => process.stderr.write(`[dsh-launch] ${parts.join(' ')}\n`)
+// 启动日志统一到安装根 dsh.log（续四问题二）：控制台仍输出（--console 诊断可见），
+// 同时追加到统一日志；IS_WIN 才落盘（Linux/UOS 保留原样，避免行为漂移）。
+// 初始化在 main() 里做，这里只闭包引用 dshLogRoot（null=未初始化，跳过落盘）。
+let dshLogRoot = null
+const log = (...parts) => {
+  const msg = parts.join(' ')
+  process.stdout.write(`[dsh-launch] ${msg}\n`)
+  if (IS_WIN && dshLogRoot) appendLog(dshLogRoot, 'launch', msg)
+}
+const fail = (...parts) => {
+  const msg = parts.join(' ')
+  process.stderr.write(`[dsh-launch] ${msg}\n`)
+  if (IS_WIN && dshLogRoot) appendLog(dshLogRoot, 'launch', `错误：${msg}`)
+}
 
 /**
  * 解析 Electron：配置指定（绝对路径优先）→ 私有 runtime 目录（版本号最大的）→ PATH。
@@ -51,7 +64,7 @@ function findElectron(configured) {
       .reverse()
     for (const dir of dirs) {
       // Windows zip 解压后 exe 在根；Linux tarball 在 electron-vX/electron。
-      for (const rel of IS_WIN ? ['electron.exe', join('electron.exe')] : ['electron']) {
+      for (const rel of IS_WIN ? ['electron.exe'] : ['electron']) {
         const candidate = join(RUNTIME_DIR, dir, rel)
         if (existsSync(candidate)) return candidate
       }
@@ -97,6 +110,18 @@ function reloadConfig() {
 }
 
 function main() {
+  // 统一日志初始化（续四问题二）：必须先于其它所有 log/fail 调用。
+  if (IS_WIN) {
+    dshLogRoot = SHELL_ROOT
+    try {
+      const shellPkg = JSON.parse(readFileSync(join(SHELL_ROOT, 'package.json'), 'utf8'))
+      initLog(SHELL_ROOT, { tag: 'launch', version: shellPkg.version ?? '', pid: process.pid })
+      // 传给子脚本（bootstrap/install-plugins）让它们写同一文件；缺失时它们各自兜底。
+      process.env.DSH_LOG_FILE = logPath(SHELL_ROOT)
+    } catch {
+      // 初始化失败不阻断启动，log/fail 仍有控制台输出。
+    }
+  }
   let config
   try {
     config = reloadConfig()
@@ -129,7 +154,11 @@ function main() {
     electron = findElectron(config.launcher?.electron)
   }
   if (!electron) {
-    fail(IS_WIN ? '仍无法定位 Electron。请手动运行 tools\\bootstrap.ps1' : '仍无法定位 Electron。请手动执行：bash tools/bootstrap.sh install')
+    // bootstrap.sh 在检测到另一个安装进程持锁时会 exit 0 跳过（本次不装），
+    // 于是 reloadConfig 后仍可能没有 electron —— 此时最可能是并发安装还没完成。
+    fail(IS_WIN
+      ? '仍无法定位 Electron：可能另一个安装进程正在进行，请稍等几秒后重试；或手动运行 tools\\bootstrap.ps1'
+      : '仍无法定位 Electron：可能另一个安装进程正在进行，请稍等几秒后重试；或手动执行 bash tools/bootstrap.sh install')
     process.exit(5)
   }
 
@@ -142,7 +171,8 @@ function main() {
   })
   config = ensured.config
   if (!ensured.check.ok) {
-    fail(`内核不可用（${ensured.check.reason ?? 'unknown'}）。请执行：${IS_WIN ? 'tools\\bootstrap.ps1' : 'bash tools/bootstrap.sh install'}`)
+    const detail = ensured.check.versionError ? `，原因：${ensured.check.versionError}` : ''
+    fail(`内核不可用（${ensured.check.reason ?? 'unknown'}${detail}）。请执行：${IS_WIN ? 'tools\\bootstrap.ps1' : 'bash tools/bootstrap.sh install'}`)
     process.exit(8)
   }
 
@@ -157,15 +187,69 @@ function main() {
 
   // 允许用环境变量给 Electron 追加参数，例如 --no-sandbox / --disable-gpu。
   const extraArgs = (process.env.DSH_ELECTRON_ARGS || '').split(/\s+/).filter(Boolean)
-  const args = [...extraArgs, MAIN_ENTRY]
+  // Electron app path：Windows 传 SHELL_ROOT 目录（Electron 读根 package.json 的
+  // main/type/version，app.getVersion() 才是真实壳版本，见 issue IL3QIA 续三问题一）；
+  // 非 Windows 保持传 main.js 入口文件的原行为（Linux/UOS 无版本误读问题，避免回归）。
+  const appPath = IS_WIN ? SHELL_ROOT : MAIN_ENTRY
+  const args = [...extraArgs, appPath]
   const env = { ...process.env }
   if (config.launcher?.nodeBinDir && !env.PATH?.startsWith(config.launcher.nodeBinDir)) {
     env.PATH = `${config.launcher.nodeBinDir}${DELIM}${env.PATH || ''}`
   }
 
   log(`启动 Electron：${electron}`)
-  log(`主进程入口：${MAIN_ENTRY}`)
+  log(`主进程入口：${appPath}`)
 
+  // Windows：从架构上解耦控制台（issue IL3QIA 续二问题二）。
+  // v1.2.1 的 hideConsoleWindow 用 PowerShell 子进程 hide 自己的控制台，隐藏不了
+  // 祖父 cmd.exe /c launcher.bat 的窗口；且 ConPTY/Windows Terminal 下 P/Invoke
+  // 隐藏伪控制台句柄也无效。根治：Electron 用 detached + windowsHide 独立启动，
+  // stdio 重定向到日志文件（保留诊断），父 launch.js 随即退出 → cmd 窗口关闭，
+  // Electron 成为独立 GUI 进程，由窗口/托盘控制生命周期。
+  // 启动阶段（自举/插件/内核检查）的错误仍在 spawn 之前输出到可见控制台，不受影响。
+  if (IS_WIN) {
+    // Electron stdout/stderr 并入统一 dsh.log（续四问题二），不再单独写 electron.log。
+    const electronLog = IS_WIN && dshLogRoot ? logPath(dshLogRoot) : join(RUNTIME_DIR, 'electron.log')
+    let logFd
+    try { logFd = openSync(electronLog, 'a') } catch { /* 日志失败不阻断启动 */ }
+    /** @type {import('node:child_process').ChildProcess} */
+    let child
+    try {
+      // 不能设 windowsHide:true（issue IL3QIA 续三问题三）：它让 Electron 主窗以
+      // SW_HIDE 状态创建，即使 main.js 里 show:true 也 isVisible()=false，用户要点
+      // 托盘才出来。electron.exe 是 GUI 子系统程序，detached + stdio 重定向已足够
+      // 让 cmd 窗口随父退出而关闭，无需 windowsHide。
+      child = spawn(electron, args, {
+        cwd: SHELL_ROOT, env, detached: true,
+        stdio: logFd === undefined ? 'ignore' : ['ignore', logFd, logFd],
+      })
+    } catch (error) {
+      fail(`Electron 启动失败：${error?.message ?? error}`)
+      if (logFd !== undefined) closeSync(logFd)
+      process.exit(6)
+    }
+    let spawned = false
+    child.once('spawn', () => { spawned = true })
+    child.on('error', (error) => {
+      // spawn 失败（可执行文件不存在等）：此刻父进程还在，错误可见。
+      fail(`Electron 进程错误：${error.message}`)
+      process.exitCode = 7
+    })
+    // unref 后父进程不被子进程挂住；给 error 事件一个极短窗口再退出，
+    // 确保 spawn 同步失败能被 stderr 捕获到。
+    child.unref()
+    setTimeout(() => {
+      if (logFd !== undefined) closeSync(logFd)
+      if (!spawned) {
+        // spawn 事件未到但也没 error（罕见），保守留窗口让用户看到状态。
+        log('Electron 启动中（独立进程），启动器退出。')
+      }
+      process.exit(0)
+    }, 300)
+    return
+  }
+
+  // 非 Windows：保持前台父进程行为（Linux/UOS 由桌面会话管理，无 cmd 黑框问题）。
   /** @type {import('node:child_process').ChildProcess} */
   let child
   try {
@@ -182,8 +266,6 @@ function main() {
 
   child.on('exit', (code, signal) => {
     if (signal) {
-      // 子进程被信号终止时，把同一信号转发给自身，保持与直接运行 Electron
-      // 一致的退出语义（上层拿到 128+signal）。
       try {
         process.kill(process.pid, signal)
       } catch {
@@ -194,7 +276,6 @@ function main() {
     process.exit(code ?? 0)
   })
 
-  // 父进程收到终止信号时转给 Electron，让它有机会走 before-quit 收内核。
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
       if (child && child.exitCode === null && !child.killed) {

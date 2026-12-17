@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   dsh-deepin-shell 的 Windows 运行时自举脚本（对应 Linux 版 bootstrap.sh）。
 .DESCRIPTION
@@ -36,19 +36,30 @@ $RuntimeDir     = Join-Path $LocalAppData 'dsh-deepin-shell\runtime'
 $UserConfigDir  = Join-Path $AppData 'dsh-deepin-shell'
 $UserConfig     = Join-Path $UserConfigDir 'config.json'
 $GlobalConfig   = Join-Path (Split-Path -Parent $PSScriptRoot) 'config.json'
-$LogFile        = Join-Path $LocalAppData 'dsh-deepin-shell\bootstrap.log'
+$InstallRoot    = Split-Path -Parent $PSScriptRoot
+# 统一日志（续四问题二）：优先写 launch.js 传来的 $env:DSH_LOG_FILE（安装根 dsh.log，UTF-8），
+# 不再双写 bootstrap.log 两份。独立手动运行本脚本时兜底用安装根 dsh.log。
+$UnifiedLog     = if ($env:DSH_LOG_FILE) { $env:DSH_LOG_FILE } else { Join-Path $InstallRoot 'dsh.log' }
+$InstallLogFile = $UnifiedLog  # 保留变量名兼容下方 Fail() 的提示文案
 $Marker         = Join-Path $LocalAppData 'dsh-deepin-shell\.bootstrap-ok'
 
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogFile) | Out-Null
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $UnifiedLog) | Out-Null
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 
+# UTF-8（无 BOM）追加：PowerShell 5.1 Add-Content 默认 ANSI/GBK，显式 UTF8 避免与
+# launch.js/electron 的 UTF-8 混排乱码（续四问题二编码混杂）。
 function Log($msg) {
   $line = "[bootstrap] $msg"
   Write-Host $line
-  Add-Content -Path $LogFile -Value "$((Get-Date).ToString('s')) $line" -ErrorAction SilentlyContinue
+  $stamp = "$((Get-Date).ToString('s')) $line"
+  Add-Content -Path $UnifiedLog -Value $stamp -Encoding utf8 -ErrorAction SilentlyContinue
 }
 
-function Fail($msg) { Log "ERROR: $msg"; throw $msg }
+function Fail($msg) {
+  Log "ERROR: $msg"
+  Log "失败，请把日志文件发给支持：$InstallLogFile"
+  throw $msg
+}
 
 # ── 架构 ────────────────────────────────────────────────────────────────
 function Resolve-Arch {
@@ -67,6 +78,14 @@ function Resolve-Arch {
   }
 }
 $TargetArch = Resolve-Arch
+# ── 诊断摘要：日志开头记录环境，排障时一眼看清 ──────────────────────────
+Log "===== 自举开始 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ====="
+Log "日志位置：$InstallLogFile"
+Log "PowerShell: $($PSVersionTable.PSVersion) / $($PSVersionTable.PSEdition)"
+Log "进程架构: $env:PROCESSOR_ARCHITECTURE；目标架构: $TargetArch"
+Log "用户目录: $HomeDir"
+Log "运行时目录: $RuntimeDir"
+Log "脚本目录: $PSScriptRoot"
 Log "目标架构：$TargetArch"
 
 # ── 下载文件（带进度）───────────────────────────────────────────────────
@@ -76,7 +95,10 @@ function Download-File([string[]]$Urls, [string]$Dest) {
       Log "下载 $url"
       $ProgressPreference = 'SilentlyContinue'  # 加速 Invoke-WebRequest
       Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 600
-      if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -gt 0)) { return $true }
+      if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -gt 0)) {
+        Log "  下载完成：$(Split-Path -Leaf $Dest)，$([math]::Round((Get-Item $Dest).Length / 1MB, 1)) MB"
+        return $true
+      }
     } catch {
       Log "  源失败：$($_.Exception.Message)"
     }
@@ -84,12 +106,35 @@ function Download-File([string[]]$Urls, [string]$Dest) {
   return $false
 }
 
+# 递归找 exe：解压后无论 zip 顶层有没有多包一层，都能定位到真正的 exe。
+# 旧版没有展平逻辑、下载到的 zip 结构变化、或用户拿到旧安装包时，这一层是兜底。
+function Find-Exe([string]$Root, [string]$Name) {
+  $direct = Join-Path $Root $Name
+  if (Test-Path $direct) { return $direct }
+  $found = Get-ChildItem -Path $Root -Filter $Name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($found) { return $found.FullName }
+  return $null
+}
+
 # ── 解压 zip ────────────────────────────────────────────────────────────
 function Expand-Zip([string]$Zip, [string]$Dest) {
+  # 下载可能被代理/网关换成 HTML 错误页（几 KB），先挡一道，避免解压出垃圾。
+  $minBytes = 1024 * 1024
+  if (-not (Test-Path $Zip) -or (Get-Item $Zip).Length -lt $minBytes) {
+    Fail "下载的压缩包无效（小于 1MB）：$Zip —— 可能是网络被拦截，请换网络后重试"
+  }
+  Log "解压 $(Split-Path -Leaf $Zip) → $Dest"
   if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest -ErrorAction SilentlyContinue }
   New-Item -ItemType Directory -Force -Path $Dest | Out-Null
   Add-Type -AssemblyName System.IO.Compression.FileSystem
-  [System.IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Dest)
+  try {
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Dest)
+  } catch {
+    Fail "解压失败（压缩包损坏或不完整）：$($_.Exception.Message) —— 删除 $Zip 后重试会自动重新下载"
+  }
+  # 不再 Move-Item 展平顶层目录：那个步骤在 node_modules 上会撞「访问被拒绝」
+  # （Windows  Defender/索引/占用），而且完全没必要 —— Find-Exe 会递归定位真正的 exe，
+  # 无论 zip 顶层多包几层都能找到。搬文件这一步既危险又多余，彻底移除。
 }
 
 # ── 探测已有组件 ────────────────────────────────────────────────────────
@@ -128,20 +173,62 @@ if (-not $NodeBin) {
   $urls = $NODE_MIRRORS | ForEach-Object { "$_/$NODE_WANT/$file" }
   if (-not (Test-Path $zip)) { if (-not (Download-File $urls $zip)) { Fail "Node 下载失败（已试全部镜像）" } }
   $dest = Join-Path $RuntimeDir "node-$NODE_WANT-win-$TargetArch"
-  if (-not (Test-Path (Join-Path $dest 'node.exe'))) { Expand-Zip $zip $dest }
-  $NodeBin = Join-Path $dest 'node.exe'
-  if (-not (Test-Path $NodeBin)) { Fail "解压后未找到 node.exe：$NodeBin" }
+  # 双层布局（node-vX\node-vX\node.exe）下 Test-Path $dest\node.exe 恒 false，
+  # 会每次重启都重新解压覆盖。用 Find-Exe 递归判已存在才复用。
+  $NodeBin = Find-Exe $dest 'node.exe'
+  if (-not $NodeBin) { Expand-Zip $zip $dest; $NodeBin = Find-Exe $dest 'node.exe' }
+  if (-not $NodeBin) { Fail "解压后未找到 node.exe：$dest —— 已递归搜索仍无，请删除 $zip 后重试" }
   Log "Node 就绪：$NodeBin"
 } else {
   Log "复用已装 Node：$NodeBin"
 }
 $NodeBinDir = Split-Path -Parent $NodeBin
 
+# ── 启用 pnpm（内核 `plugin --profile add` 底层依赖它）───────────────────
+# DSH 的 plugin manager 装插件走 `pnpm add <spec>`，默认通过 PATH 解析 `pnpm`。
+# 私有 Node 自带 corepack（含 pnpm shim）但未启用，PATH 里也没有 pnpm → 插件安装
+# 每次都在 `pnpm list` 就失败。这里 enable 到 $NodeBinDir，并预热一次触发 pnpm
+# 本体下载（国内镜像），确保 install-plugins.ps1 与内核子进程都能找到 pnpm。
+$CorepackCmd = Join-Path $NodeBinDir 'corepack.cmd'
+$PnpmCmd = Join-Path $NodeBinDir 'pnpm.cmd'
+if (Test-Path $CorepackCmd) {
+  $env:COREPACK_NPM_REGISTRY = 'https://registry.npmmirror.com'
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    if (-not (Test-Path $PnpmCmd)) {
+      Log "启用 pnpm（corepack，国内镜像）…"
+      & $CorepackCmd enable pnpm --install-directory $NodeBinDir 2>&1 | ForEach-Object { Log $_ }
+    }
+    if (Test-Path $PnpmCmd) {
+      # corepack 首次运行会把「about to download / Downloading …」进度写 stderr。
+      # PowerShell 5.1 在 2>&1 下把每行 stderr 包成 NativeCommandError（红色报错文本，
+      # 见 issue IL3QIA 续二报告问题一）；这里只取 stdout 的版本号，stderr 丢弃，
+      # 用 $LASTEXITCODE 判真实成功与否，不再把错误对象拼进「就绪」文案。
+      $pv = (& $PnpmCmd --version 2>$null | Out-String).Trim()
+      if ($LASTEXITCODE -eq 0 -and $pv) {
+        Log "pnpm 已就绪：$pv"
+      } else {
+        Log "WARN: pnpm --version 返回 $LASTEXITCODE，可能首次下载尚未完成（不影响后续插件安装）"
+      }
+    } else {
+      Log "WARN: corepack 未生成 pnpm.cmd，插件安装可能失败"
+    }
+  } catch {
+    Log "WARN: pnpm 启用失败：$($_.Exception.Message)（插件安装可能受影响）"
+  } finally {
+    $ErrorActionPreference = $prevEap
+    Remove-Item Env:\COREPACK_NPM_REGISTRY -ErrorAction SilentlyContinue
+  }
+} else {
+  Log "WARN: 未找到 corepack.cmd，跳过 pnpm 启用（插件安装可能失败）"
+}
+
 # ── 下载 Electron ───────────────────────────────────────────────────────
 $electronDirName = "electron-$ELECTRON_WANT-win32-$TargetArch"
 $electronDest = Join-Path $RuntimeDir $electronDirName
-$ElectronBin = Join-Path $electronDest 'electron.exe'
-if (Test-Path $ElectronBin) {
+$ElectronBin = Find-Exe $electronDest 'electron.exe'
+if ($ElectronBin) {
   Log "复用已装 Electron：$ElectronBin"
 } else {
   $file = "electron-$ELECTRON_WANT-win32-$TargetArch.zip"
@@ -149,7 +236,9 @@ if (Test-Path $ElectronBin) {
   $urls = $ELECTRON_MIRRORS | ForEach-Object { "$_/$ELECTRON_WANT/$file" }
   if (-not (Test-Path $zip)) { if (-not (Download-File $urls $zip)) { Fail "Electron 下载失败（已试全部镜像）" } }
   Expand-Zip $zip $electronDest
-  if (-not (Test-Path $ElectronBin)) { Fail "解压后未找到 electron.exe：$ElectronBin" }
+  $foundElectron = Find-Exe $electronDest 'electron.exe'
+  if ($foundElectron) { $ElectronBin = $foundElectron }
+  else { Fail "解压后未找到 electron.exe：$electronDest —— 已递归搜索仍无，请删除 $zip 后重试" }
   Log "Electron 就绪：$ElectronBin"
 }
 
@@ -167,7 +256,25 @@ if ($ForceUpdate -or -not (Test-Path $DshCmd)) {
   $env:npm_config_prefix = $NpmGlobalPrefix
   $env:npm_config_registry = $NPM_REGISTRY
   $env:npm_config_allow_scripts = '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs'
-  & $NodeBin (Join-Path $NodeBinDir 'node_modules\npm\bin\npm-cli.js') install -g '@deepseek-ai/dsh@latest' 2>&1 | ForEach-Object { Log $_ }
+  # koffi 的原生编译脚本（cnoke.cjs）内部直接调 `node`，而私有 node 不在系统 PATH。
+  # 把 NodeBinDir 放到 PATH 最前，让这类 install script 能找到 node（issue IL3Q4A）。
+  $prevPath = $env:PATH
+  if ($NodeBinDir -and ($env:PATH -notlike "$NodeBinDir*")) { $env:PATH = "$NodeBinDir;$env:PATH" }
+  # npm 把 deprecation 等 warning 写到 stderr；在 $ErrorActionPreference='Stop' 下，
+  # PowerShell 5.1 会把外部命令的 stderr 当 NativeCommandError 抛出，中断安装
+  # （实测卡在 "npm warn deprecated node-domexception"）。临时降为 Continue，
+  # 让 warning 正常记进日志，不影响安装。
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $NodeBin (Join-Path $NodeBinDir 'node_modules\npm\bin\npm-cli.js') install -g '@deepseek-ai/dsh@latest' 2>&1 | ForEach-Object { Log $_ }
+    $npmExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+    $env:PATH = $prevPath
+  }
+  Log "npm 安装退出码：$npmExit"
+  if ($npmExit -ne 0) { Log "WARN: npm 安装返回 $npmExit，内核可能在下次启动补齐" }
   Remove-Item Env:\npm_config_allow_scripts -ErrorAction SilentlyContinue
   Remove-Item Env:\npm_config_prefix -ErrorAction SilentlyContinue
   Remove-Item Env:\npm_config_registry -ErrorAction SilentlyContinue
@@ -182,23 +289,32 @@ if (Test-Path $DshCmd) {
 # ── 写回用户配置 ────────────────────────────────────────────────────────
 function Write-Config {
   New-Item -ItemType Directory -Force -Path $UserConfigDir | Out-Null
+  # PS5.1 的 Get-Content 默认按系统 ANSI(GBK) 解码；读 UTF-8 中文 config.json 会把
+  # _comment 里的中文变乱码，ConvertFrom-Json 报「传入的对象无效」。必须显式 UTF8。
+  # 解析失败一律降级为空/全局配置，绝不让它中断自举（否则 launcher 拿不到路径）。
+  $cfg = $null
   if (Test-Path $UserConfig) {
     Copy-Item -Force $UserConfig "$UserConfig.bak-bootstrap" -ErrorAction SilentlyContinue
-    $cfg = Get-Content $UserConfig -Raw | ConvertFrom-Json
-  } elseif (Test-Path $GlobalConfig) {
-    $cfg = Get-Content $GlobalConfig -Raw | ConvertFrom-Json
-  } else {
-    Fail "找不到全局配置：$GlobalConfig"
+    try { $cfg = Get-Content $UserConfig -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cfg = $null }
   }
-  if (-not $cfg.launcher) { $cfg | Add-Member -NotePropertyName launcher -NotePropertyValue @{} }
+  if ($null -eq $cfg -and (Test-Path $GlobalConfig)) {
+    try { $cfg = Get-Content $GlobalConfig -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cfg = $null }
+  }
+  if ($null -eq $cfg) { $cfg = [PSCustomObject]@{} }
+  # 必须是 PSCustomObject 而非 Hashtable @{}：ConvertTo-Json 对 IDictionary 只序列化
+  # 字典键，Add-Member 加的 ETS note property（electron/nodeBinDir/systemDsh）会全丢。
+  if (-not $cfg.launcher) { $cfg | Add-Member -NotePropertyName launcher -NotePropertyValue ([PSCustomObject]@{}) }
   if ($ElectronBin) { $cfg.launcher | Add-Member -Force -NotePropertyName electron -NotePropertyValue $ElectronBin }
   if ($NodeBinDir) { $cfg.launcher | Add-Member -Force -NotePropertyName nodeBinDir -NotePropertyValue $NodeBinDir }
   if ($DshBin) { $cfg.launcher | Add-Member -Force -NotePropertyName systemDsh -NotePropertyValue $DshBin }
-  $cfg | ConvertTo-Json -Depth 20 | Set-Content $UserConfig -Encoding UTF8
+  # PS5.1 的 `Set-Content -Encoding UTF8` 会写 BOM（EF BB BF），Node 侧 JSON.parse
+  # 读到 BOM 首字符会抛异常。用 .NET 的 UTF8Encoding($false) 写**无 BOM** 的 UTF-8。
+  $json = $cfg | ConvertTo-Json -Depth 20
+  [IO.File]::WriteAllText($UserConfig, $json, (New-Object Text.UTF8Encoding($false)))
   Log "已写回用户配置：$UserConfig"
 }
 Write-Config
 
 New-Item -ItemType File -Force -Path $Marker | Out-Null
-Log "自举完成。日志：$LogFile"
+Log "自举完成。日志：$UnifiedLog"
 exit 0

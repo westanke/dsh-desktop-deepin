@@ -55,6 +55,35 @@ const RENDERER_ROOT = join(SHELL_ROOT, 'renderer')
 const START_URL = 'dsh-app://app/'
 const LOADING_URL = 'dsh-app://shell/loading.html'
 
+// ── 单实例 + 独立 userData（issue IL3QIA 续三问题二）──────────────────
+// 没有单实例锁时，用户因界面未显示而反复双击 → 多个 Electron 主进程争用默认
+// %APPDATA%\Electron 的 GPU/磁盘缓存 → 一堆 "Unable to create cache" 错误日志、
+// 多个托盘与内核进程。第二实例直接退出并唤起主实例窗口。
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    } else if (app.isReady()) {
+      mainWindow = createWindow()
+    }
+  })
+}
+// Chromium 数据落到独立目录，不占默认 %APPDATA%\Electron（也避免与业务 workspaces 混放）。
+// 必须在 app.whenReady() 之前设置。用户显式配置的 userDataDir 仍是内核 data-shell 的落点，
+// Electron 自身数据固定放其下的 electron-user-data 子目录。
+const electronUserData = join(homedir(), '.config', 'dsh-deepin-shell', 'electron-user-data')
+try {
+  mkdirSync(electronUserData, { recursive: true })
+  app.setPath('userData', electronUserData)
+} catch (error) {
+  console.error('[dsh-shell] 设置 userData 失败：', error?.message ?? error)
+}
+
 // 建窗口前注册特权 scheme。
 registerShellScheme(protocol)
 
@@ -129,6 +158,9 @@ function createWindow() {
     minWidth: 720,
     minHeight: 520,
     show: true,
+    // 菜单栏无实用价值（功能都在托盘），且 Windows 上固定占窗口顶部一行（issue IL3QIA 续四问题三）：
+    // autoHideMenuBar 让菜单默认收起（按 Alt 才临时显示），removeMenu 彻底移除。
+    autoHideMenuBar: true,
     backgroundColor: '#f7f9fc',
     icon: windowIconPath() ?? undefined,
     webPreferences: {
@@ -139,7 +171,23 @@ function createWindow() {
       webSecurity: true,
     },
   })
+  // 彻底移除窗口菜单栏（续四问题三；功能都在托盘，去掉不丢能力）。
+  win.removeMenu()
   win.loadURL(LOADING_URL)
+  // 双保险（issue IL3QIA 续三问题三）：即使将来某启动路径继承了隐藏显示状态，
+  // 首帧就绪时也显式 show，保证 isVisible()=true、不依赖托盘点击才出现。
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed() && !win.isVisible()) win.show()
+  })
+  // 关窗不退出：拦截 close，隐藏到托盘（退出走托盘菜单/退出码，shuttingDown 为真才放行）。
+  // 之前只有 closed→null、无 close 拦截，点 X 直接销毁窗口、托盘又无 click 监听，
+  // 导致「关了就再也点不出来」（issue IL3QIA 续二问题四）。
+  win.on('close', (event) => {
+    if (!shuttingDown) {
+      event.preventDefault()
+      win.hide()
+    }
+  })
   win.on('closed', () => { mainWindow = null })
 
   // WebSocket 鉴权头改写（关键）：内核前端从 __DSH_TRANSPORT__.streamBaseUrl
@@ -216,7 +264,13 @@ function installProtocol() {
 /** 准备 shell.patch（目录选择器降级时成对挂载），返回要传给内核的 --patch 路径。 */
 function prepareShellPatch(userDataDir) {
   const strategy = resolveDirectoryPicker({ configured: config.kernel?.directoryPicker ?? 'auto' })
-  const yaml = buildShellPatch({ strategy })
+  // 固定默认工作区父目录：内核首次启动靠 powershell（Windows）/xdg-user-dir（Linux）
+  // 探测「文档」目录，在精简系统/受限账户上探测失败就报「无法创建默认工作区」，
+  // 且 browse 选择对话框在部分版本点击无响应 → 用户卡死在首次启动。给一个已存在的
+  // 绝对路径让它直接建 <dir>/deepseek-harness/default-workspace，跳过系统探测。
+  const documentsDirectory = join(userDataDir, 'workspaces')
+  mkdirSync(documentsDirectory, { recursive: true })
+  const yaml = buildShellPatch({ strategy, documentsDirectory })
   if (strategy === 'browse' && !hasBrowsePair(yaml)) {
     throw new Error('shell.patch 缺少目录选择器的成对挂载，侧栏「+ 添加工作区」将不可用')
   }
@@ -275,9 +329,12 @@ async function launchKernel() {
     throw new Error(`未找到可运行的内核 dsh（${reasonZh(kernelCheck.reason)}）。请安装 dsh 或配置 launcher.systemDsh`)
   }
   // Node/Electron 不达标只警告：系统内核模式下 nodeBinDir 可能已给出可用 node。
+  // 配置里的 nodeBinDir 可能因升级/清理残留而指向一个没有 node 的目录——直接 spawn
+  // 会 ENOENT 让内核起不来。存在性校验不通过就回退到已探测到的可用 node。
   const nodeBin = config.launcher?.nodeBinDir
   const nodeExe = isWindows() ? 'node.exe' : 'node'
-  const nodePath = nodeBin ? join(nodeBin, nodeExe) : (nodeCheck.path ?? nodeExe)
+  const nodeInConfig = nodeBin ? join(nodeBin, nodeExe) : ''
+  const nodePath = (nodeInConfig && existsSync(nodeInConfig)) ? nodeInConfig : (nodeCheck.path ?? nodeExe)
 
   const userDataDir = config.launcher?.userDataDir ?? join(homedir(), '.local', 'share', 'dsh-deepin-shell', 'data-shell')
   mkdirSync(userDataDir, { recursive: true })
@@ -764,14 +821,31 @@ function installAppMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
+/**
+ * 显示主窗口：窗口被意外销毁（如旧版遗留的 null）时重建，否则取消最小化并聚焦。
+ * 托盘左键/双击与右键菜单统一走这里，避免「mainWindow 为 null 直接 return」的死角。
+ */
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow()
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
 function buildTray() {
   try {
     const iconPath = trayIconPath()
-    tray = new Tray(iconPath ?? '')
+    if (!iconPath) {
+      console.error('[shell] 托盘图标路径解析为空，跳过托盘创建（检查 resources/win/app.ico 是否随包）')
+      return
+    }
+    tray = new Tray(iconPath)
     const menu = Menu.buildFromTemplate([
       { label: '显示 / 隐藏窗口', accelerator: config.tray?.summonAccelerator, click: () => {
-        if (!mainWindow) return
-        if (mainWindow.isVisible()) mainWindow.hide(); else mainWindow.show()
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) mainWindow.hide()
+        else showMainWindow()
       } },
       { type: 'separator' },
       { label: '检查更新', click: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) } },
@@ -781,8 +855,13 @@ function buildTray() {
     ])
     tray.setToolTip('DeepSeek Harness 桌面版')
     tray.setContextMenu(menu)
-  } catch {
-    // 托盘在无桌面环境时可能不可用，忽略。
+    // Windows 常用左键单击/双击托盘图标唤回窗口；Electron 不会因设了右键菜单就自动处理左键。
+    tray.on('click', showMainWindow)
+    tray.on('double-click', showMainWindow)
+  } catch (error) {
+    // 托盘在无桌面环境时可能不可用（Linux headless）；但 Windows 上创建失败通常是
+    // 图标路径问题，必须留日志，否则又变成「静默没有托盘」难以排查。
+    console.error('[shell] 托盘创建失败：', error?.message ?? error)
   }
 }
 
@@ -811,7 +890,7 @@ function wireIpc() {
 
   // 反馈问卷的 device_info（不读取任何密钥/凭据，只给环境描述）。
   ipcMain.handle('shell:device-info', () => {
-    return `desktop=${process.platform};arch=${process.arch};shell=dsh-deepin-shell/1.1.0`
+    return `desktop=${process.platform};arch=${process.arch};shell=dsh-deepin-shell/${app.getVersion()}`
   })
 
   // 桌面 onboarding 只问“有没有密钥”，这里不读取值；用内核 home 下凭据文件是否存在近似判断。
@@ -826,6 +905,8 @@ function wireIpc() {
 }
 
 app.whenReady().then(() => {
+  // 双保险：无单实例锁的第二实例即使 whenReady 意外触发，也不建窗口/内核。
+  if (!gotLock) return
   try {
     config = reloadConfig()
   } catch (error) {

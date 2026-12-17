@@ -60,7 +60,7 @@ mkdirSync(RELEASE, { recursive: true })
 
 // 要随包安装的文件（壳代码，不含运行时）
 const COPY_ITEMS = [
-  'src', 'renderer', 'tools', 'config.json', 'launcher.bat',
+  'src', 'renderer', 'tools', 'config.json', 'launcher.bat', 'launcher.vbs',
   'resources/win/app.ico',
 ]
 
@@ -80,6 +80,20 @@ for (const arch of ARCHS) {
   // 固定架构标记：bootstrap.ps1 优先读它，避免 WoW64 下自动检测选错架构。
   const { writeFileSync } = await import('node:fs')
   writeFileSync(join(staging, '.arch'), arch + '\n', 'utf8')
+  // app.getVersion()/getName() 来源（issue IL3QIA 续二问题三 / 续三问题一）：
+  // launch.js 把 SHELL_ROOT 目录作为 app path 传给 Electron，Electron 读根 package.json
+  // 的 main/type/name/version。缺字段时 app.getVersion() 回退 Electron 自身版本（45.3.0）、
+  // getName() 回退 Electron，导致「检查更新」拿 v45.3.0 比较恒判无新版。
+  // 必须声明 main（入口）与 type:module（main.js/launch.js 是 ESM，消除 MODULE_TYPELESS
+  // 警告，见续三问题二）；preload.cjs 用 .cjs 后缀不受 type:module 影响。
+  writeFileSync(join(staging, 'package.json'), JSON.stringify({
+    name: 'dsh-deepin-shell',
+    productName: 'DeepSeek Harness',
+    version: VERSION,
+    type: 'module',
+    main: 'src/main.js',
+    private: true,
+  }, null, 2) + '\n', 'utf8')
 
   const outName = `dsh-deepin-shell-${VERSION}-win-${arch}-setup.exe`
   const outPath = join(RELEASE, outName)
@@ -88,6 +102,7 @@ for (const arch of ARCHS) {
   log(`编译 ${arch} → ${outName}`)
   const res = spawnSync(makensis, [
     `-DSTAGING=${staging.replaceAll('\\', '/')}`,
+    `-DAPP_VER=${VERSION}`,
     `-DOUTFILE=${outPath.replaceAll('\\', '/')}`,
     nsi,
   ], {

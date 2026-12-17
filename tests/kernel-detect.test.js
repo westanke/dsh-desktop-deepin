@@ -74,6 +74,17 @@ test('detectKernel：自动探测到的内核 --version 跑不通时报 not-runn
   assert.equal(result.reason, 'not-runnable')
 })
 
+test('detectKernel：not-runnable 时透出 versionError 供启动日志诊断真实原因', () => {
+  const result = detectKernel({
+    find: () => '/some/dsh.cmd',
+    read: (bin, args, path, onError) => { onError?.(new Error('spawn EINVAL')); return null },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'not-runnable')
+  // 注入的 read 没有收集 diag（diag 只在默认 reader 里写），这里确认字段存在即可。
+  assert.ok('versionError' in result)
+})
+
 test('kernelSearchDirs：包含常见位置且去重、忽略不存在的目录项', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kd-dirs-'))
   mkdirSync(join(dir, '.local', 'bin'), { recursive: true })

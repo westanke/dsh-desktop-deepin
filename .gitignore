@@ -1,12 +1,15 @@
 # 构建产物
-release/*.deb
-release/.stage/
+release/
+.scratch/
+node_modules/
 # 依赖与运行时（本壳不含这些，首次启动按需下载到用户目录）
 node_modules/
 runtime/
 # 本地状态与日志
 *.log
 .dsh-desktop/
+# 调查报告（历史记录，不纳入 git 管理）
+investigations/
 # 编辑器/系统
 .DS_Store
 *.swp
