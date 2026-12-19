@@ -28,10 +28,18 @@
 
 ## 第二条 技术选型冻结
 
-1. **选 Electron，不选 Tauri 2**。理由是可测的依赖事实，不是偏好：Tauri 2 在 Linux 强制依赖
-   `libwebkit2gtk-4.1`，而目标系统 UOS 20 的源里只有 `4.0`，装不上；系统 WebView 版本碎片化；
-   社区预编译二进制的 glibc/GLIBCXX 基线高于目标系统。Electron 自带 Chromium，把不确定性从用户
-   系统搬进自己的包。除非目标系统基线整体升级且经实测验证，否则不重开此决策。
+1. **选 Electron，不选 Tauri 2，也不选任何基于系统 WebView 的替代桌面壳**（含 Go 系壳，如 MyGo、
+   Wails、webview/webview）。理由是可测的依赖事实，不是偏好：
+   - Tauri 2 在 Linux 强制依赖 `libwebkit2gtk-4.1`，而目标系统 UOS 20 的源里只有 `4.0`，装不上；
+   - 即便退用系统自带的 WebKitGTK（UOS 20 实测 `2.38.6.0-deepin1`），其 JS 引擎也不支持正则后行
+     断言 lookbehind（`(?<=` / `(?<!)`；需 WebKit 2.42+ / Safari 16.4+），而现代 DSH 前端大量
+     使用（primitives bundle 中 `(?<=` 280 处、`(?<!` 442 处）——插件 bundle 解析即失败，UI 报
+     `Failed to load plugins`。这一限制与编译期是否使用 cgo 无关：Go 系壳能 `CGO_ENABLED=0`
+     交叉编译三平台，但运行时仍 dlopen 系统 WebKit，同样跑不动；
+   - 系统 WebView 版本碎片化，行为无法统一预期；社区预编译二进制的 glibc/GLIBCXX 基线高于目标系统。
+   Electron 自带 Chromium，把不确定性从用户系统搬进自己的包。除非目标系统 WebKit 基线整体升级且经
+   实测验证，否则不重开此决策。实测依据见
+   `investigations/调查-MyGo壳WebKit版本硬限制-20261219.md`。
 2. **只加载官方 Web UI**：页面经 `dsh-app://app/` 协议由壳域转发到内核，请求带本次启动票据。
    不得把内核端口直接暴露成页面域名，也不得绕过协议层直连。
 3. **不锁内核版本**：壳用系统里可运行的 `dsh` 作为内核（可用 `launcher.systemDsh` 指定），不下载

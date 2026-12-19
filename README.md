@@ -13,16 +13,19 @@
 >
 > 任务完成通知默认开启（`config.json` 的 `notifyOnComplete: true`）。完成信号来自内核 `$events` 事件流的 `api-session/status`（running `true→false`），不再是脆弱的 DOM 文本猜测，因此不会因流式输出的帧间抖动误弹；通知正文附最后一轮回复摘要与本轮调用的工具名，同一会话 60 秒节流。原理见 `src/task-events.js`，接线见 `src/main.js` 的 `startTaskEventWatch`。不想要可改为 `false`。托盘 tooltip 仍实时显示「生成中」。
 
-## 2. 为什么是 Electron，而不是 Tauri 2
+## 2. 为什么是 Electron，而不是 Tauri 2 或其它系统 WebView 壳
 
 | 约束 | 实际情况 | 结论 |
 | --- | --- | --- |
 | Tauri 2 的 Linux 依赖 | 强制依赖 `libwebkit2gtk-4.1` | UOS 20 的源里只有 `4.0`，依赖装不上 |
-| 系统 WebView | 各版本、各发行版内置版本碎片化 | 行为无法统一预期 |
+| 系统 WebView 的 JS 引擎 | UOS 20 实测 WebKitGTK `2.38.6.0-deepin1`，不支持正则后行断言 lookbehind（`(?<=` / `(?<!)`；需 2.42+ / Safari 16.4+），而现代 DSH 前端大量使用（primitives bundle 中 `(?<=` 280 处、`(?<!` 442 处） | 插件 bundle 解析即失败，UI 报 `Failed to load plugins`；退用系统自带 WebView 也跑不动现代前端 |
+| 版本碎片化 | 各发行版、各版本内置 WebView 不一致 | 行为无法统一预期 |
 | 老系统基线 | UOS 20 为 glibc 2.31 / GLIBCXX_3.4.25 | 社区预编译二进制要求更高，直接跑不起来 |
 | Electron 方案 | 自带 Chromium 运行时 | 把不确定性从用户系统搬进自己的包，只管分发这一份 |
 
 代价是包体变大；处理方式是把大块运行时从 deb 里拆出去按需下载（见第 6 节），让安装包本身保持约 160KB。
+
+这条限制同样适用于 MyGo / Wails 等基于系统 WebView 的 Go 系壳：它们编译期确实 `CGO_ENABLED=0`、可在一台机器上交叉编译三平台，但运行时仍要 dlopen 系统 WebKitGTK，在本机 2.38 上一样跑不起现代 DSH 前端——**「无 cgo 交叉编译」和「跑得动前端」是两回事**。实测依据见 `investigations/调查-MyGo壳WebKit版本硬限制-20261219.md`。
 
 ## 3. Deepin / UOS 专属坑与处理
 
