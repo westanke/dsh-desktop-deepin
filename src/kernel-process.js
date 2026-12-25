@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
 import { LogBuffer } from './log-redact.js'
 import { extractKernelOrigin, extractWebToken } from './kernel-args.js'
+import { systemBin } from './win-system.js'
 
 /**
  * spawn 选项。独立进程组是避免孤儿进程的关键。
@@ -183,7 +184,10 @@ export class KernelProcess {
 
     if (platform === 'win32') {
       await new Promise((resolve) => {
-        spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
+        // 裁剪后的 PATH 可能不含 System32，按名字 spawn('taskkill') 会 ENOENT
+        // 并被静默吞掉，只杀直接子进程、残留孙进程占住 npm-global 文件（IL5VIJ）。
+        const taskkill = systemBin('taskkill.exe', { platform }) ?? 'taskkill'
+        spawn(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
           .on('exit', () => resolve(undefined))
           .on('error', () => resolve(undefined))
       })

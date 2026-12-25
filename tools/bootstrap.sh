@@ -65,7 +65,8 @@ NPM_REGISTRY="https://registry.npmmirror.com"
 VERBOSE=1
 LOG_FILE="$USER_HOME_DIR/bootstrap.log"
 mkdir -p "$USER_HOME_DIR" 2>/dev/null || true
-: >"$LOG_FILE" 2>/dev/null || true
+# 追加而非清空：保留上一次内核更新的失败现场，便于排查「检测有新版但装不上」。
+printf '\n===== %s bootstrap.sh %s =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${1:-check}" >>"$LOG_FILE" 2>/dev/null || true
 
 log() {
   local msg="$*"
@@ -514,16 +515,38 @@ select_npm_bin() {
   return 1
 }
 
+# 从当前生效的 dsh 入口反推它所属的 npm prefix（真实目录）。
+# 关键：机器可能存在多份 @deepseek-ai/dsh（首次自举装进 node-vX，
+# 后来 update-dsh 装进 npm-global）。更新必须落在「壳实际在用」的那份，
+# 否则会出现「检测到新版 → 提示更新成功 → 重启后版本没变」。
+resolve_dsh_prefix() {
+  local bin="${1:-}" real prefix
+  [ -n "$bin" ] || return 1
+  real="$(readlink -f "$bin" 2>/dev/null || printf '%s' "$bin")"
+  case "$real" in
+    */lib/node_modules/@deepseek-ai/dsh/*|*/lib/node_modules/@deepseek-ai/dsh)
+      prefix="${real%%/lib/node_modules/@deepseek-ai/dsh*}"
+      ;;
+    */node_modules/@deepseek-ai/dsh/*|*/node_modules/@deepseek-ai/dsh)
+      prefix="${real%%/node_modules/@deepseek-ai/dsh*}"
+      ;;
+    *) return 1 ;;
+  esac
+  [ -n "$prefix" ] && [ "$prefix" != "$real" ] && { printf '%s' "$prefix"; return 0; }
+  return 1
+}
+
 # ── 安装：dsh 内核（系统内核模式下不会走到这里）────────────────────────
 # 固定装到 $RUNTIME_DIR/npm-global，绝不写系统目录、不需要 root。
 # 入口为 $RUNTIME_DIR/npm-global/bin/dsh，src/runtime-detect.js 的
 # kernelBinFromDsh() 第一条候选正好能从它推到 lib/bin.js。
 install_dsh() {
-  log "安装 dsh 内核（npm 国内源，装到用户私有目录）…"
+  local prefix="${1:-$RUNTIME_DIR/npm-global}"
+  log "安装 dsh 内核（npm 国内源，装到 $prefix）…"
   [ -n "$NODE_BIN" ] || { bad "需要先有 Node"; return 1; }
   use_node_bin_on_path
 
-  local prefix="$RUNTIME_DIR/npm-global" npm_bin logf rc
+  local npm_bin logf rc
   mkdir -p "$prefix" || return 1
   # 必须用「自动下载的 node 自带的 npm」装最新版 dsh，绝不退化到系统 npm。
   npm_bin="$(select_npm_bin "$NODE_BIN" "$RUNTIME_DIR")" || {
@@ -584,20 +607,24 @@ link_runtime_to_local_bin() {
   real_node="$(readlink -f "$node_bin" 2>/dev/null || printf '%s' "$node_bin")"
   node_dir="${real_node%/*}"
 
-  # 收集 (链接名 -> 目标) 对。dsh 优先用 npm 全局装的入口，其次 node 同目录的。
+  # 收集 (链接名 -> 目标) 对。dsh 优先用当前生效的 DSH_BIN，
+  # 否则按 npm-global → node 同目录顺序找，避免 ~/.local/bin/dsh 指向旧副本。
   local pairs=""
   local name target
   for name in node npm npx pnpm pnpx corepack; do
     target="$node_dir/$name"
     [ -e "$target" ] && pairs="$pairs $name:$target"
   done
-  local dsh_target=""
-  for dsh_target in \
+  local dsh_target="${DSH_BIN:-}"
+  if [ -z "$dsh_target" ] || [ ! -e "$dsh_target" ]; then
+    dsh_target=""
+    for dsh_target in \
     "$RUNTIME_DIR/npm-global/bin/dsh" \
     "$RUNTIME_DIR/npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" \
     "$node_dir/dsh"; do
-    [ -e "$dsh_target" ] && break
-  done
+      [ -e "$dsh_target" ] && break
+    done
+  fi
   if [ -n "$dsh_target" ] && [ -e "$dsh_target" ]; then
     pairs="$pairs dsh:$dsh_target"
   fi
@@ -780,19 +807,32 @@ case "$cmd" in
 
   update-dsh)
     # 强制重装最新版内核（国内源），用于「检查内核版本→发现新版→用户同意」流程。
-    # install_dsh 本身就是 npm install -g @deepseek-ai/dsh@latest，覆盖安装即可升级；
-    # 它依赖 Node，故先确保 Node 在 PATH。失败直接返回非零，由主进程提示用户。
+    # 必须更新「壳实际在用」的那份内核：配置里的 systemDsh 优先，其次印记里的路径，
+    # 反推出 npm prefix 就地更新；仅当该 prefix 不可写时才退回私有 npm-global
+    # 并由 writeback 把配置切到新路径。失败直接返回非零，由主进程提示用户。
     log "更新 dsh 内核到最新版（国内源）…"
     detect
     if [ -z "$NODE_BIN" ]; then
       bad "未找到 Node，无法更新内核；请先运行 bootstrap.sh install"
       exit 1
     fi
-    install_dsh || { bad "内核更新失败，详见 $LOG_FILE"; exit 1; }
+    active_dsh="$(config_value systemDsh || true)"
+    [ -n "$active_dsh" ] || active_dsh="$DSH_BIN"
+    target_prefix="$(resolve_dsh_prefix "$active_dsh" || true)"
+    if [ -n "$target_prefix" ] && [ -w "$target_prefix" ]; then
+      info "就地更新已启用内核：$active_dsh（prefix=$target_prefix）"
+      install_dsh "$target_prefix" || { bad "内核更新失败，详见 $LOG_FILE"; exit 1; }
+    else
+      if [ -n "$target_prefix" ]; then
+        info "已启用内核所在目录不可写：$target_prefix，改更新到私有目录并切换配置"
+      fi
+      install_dsh || { bad "内核更新失败，详见 $LOG_FILE"; exit 1; }
+    fi
     detect
     report
     writeback || { bad "配置写回失败"; exit 1; }
     save_marker
+    link_runtime_to_local_bin || info "软链到 $LOCAL_BIN 未完全成功，不影响壳启动。"
     ok "dsh 内核已更新到最新版。"
     exit 0
     ;;

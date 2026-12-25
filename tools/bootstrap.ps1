@@ -274,7 +274,12 @@ if ($ForceUpdate -or -not (Test-Path $DshCmd)) {
     $env:PATH = $prevPath
   }
   Log "npm 安装退出码：$npmExit"
-  if ($npmExit -ne 0) { Log "WARN: npm 安装返回 $npmExit，内核可能在下次启动补齐" }
+  # update-dsh 是用户明确同意的升级流程：npm 失败必须返回非零，
+  # 不能像首次自举那样只告警后 exit 0，否则主进程会误报「内核已更新」。
+  if ($npmExit -ne 0) {
+    if ($ForceUpdate) { Fail "内核更新失败：npm 安装返回 $npmExit，详见 $UnifiedLog" }
+    Log "WARN: npm 安装返回 $npmExit，内核可能在下次启动补齐"
+  }
   Remove-Item Env:\npm_config_allow_scripts -ErrorAction SilentlyContinue
   Remove-Item Env:\npm_config_prefix -ErrorAction SilentlyContinue
   Remove-Item Env:\npm_config_registry -ErrorAction SilentlyContinue
@@ -283,6 +288,7 @@ if (Test-Path $DshCmd) {
   $DshBin = $DshCmd
   Log "dsh 内核就绪：$DshBin"
 } else {
+  if ($ForceUpdate) { Fail "内核更新后未找到 $DshCmd，详见 $UnifiedLog" }
   Log "WARN: dsh 内核安装未找到 $DshCmd（内核补齐将在下次启动再试）"
 }
 

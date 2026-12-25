@@ -43,6 +43,8 @@ node tools/publish-release.mjs        # 发版（需 PLATFORM/TOKEN/TAG 环境�
 6. **不碰 `debian/` 构建暂存**：`build-deb.sh` 的暂存目录在 `release/.stage/`，删 `debian/` 会毁维护者脚本。
 7. **通知不退回 DOM 文本扫描**：必须走内核 `$events`；长会话整页扫描曾吃掉 40% 主线程。
 8. **临时文件放工程 `.scratch/`**，不用 `/tmp`；调查报告放 `investigations/` 且不入 git。
+9. **隐私内容一律不公开**（见宪法第五条）：账号、密码、真实 IP/手机号、Git 令牌等不得出现在
+   代码、文档、图片/截图、提交信息或 Release 正文；本机留档放仓库根 `private/`（不入 git），对外脱敏。
 
 ## 完成定义
 

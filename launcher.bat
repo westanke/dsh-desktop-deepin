@@ -4,6 +4,11 @@ setlocal
 REM dsh-deepin-shell Windows launcher: bootstrap runtime if missing, then start Electron.
 set "SHELL_DIR=%~dp0"
 cd /d "%SHELL_DIR%"
+REM Startup-folder launch chain may pass a PATH containing only the private node dir,
+REM with no System32 (issue IL5VIJ). Restore system dirs so powershell.exe works.
+if defined SystemRoot (
+  set "PATH=%SystemRoot%\System32;%SystemRoot%\System32\WindowsPowerShell\v1.0;%SystemRoot%;%PATH%"
+)
 
 REM Find private Node under %LOCALAPPDATA%\dsh-deepin-shell\runtime (recursive).
 REM Node zip unpacks to node-vX\node.exe, so search from runtime root.

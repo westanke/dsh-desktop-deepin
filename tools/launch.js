@@ -21,10 +21,16 @@ import { homedir, platform } from 'node:os'
 import { loadConfig } from '../src/config.js'
 import { ensureKernel } from '../src/kernel-ensure.js'
 import { isWindows, pathDelimiter, runtimeDir } from '../src/platform.js'
+import { repairWindowsPath } from '../src/win-system.js'
 import { initLog, appendLog, logPath, formatLine } from '../src/win-log.js'
 
 const IS_WIN = isWindows(platform())
 const DELIM = pathDelimiter(platform())
+// 上游（开机启动文件夹 → launcher.vbs → launcher.bat）可能传入只含私有 node 目录的
+// PATH，连 System32 都没有；先修复本进程 PATH，否则后面 spawn powershell/bash 都 ENOENT。
+if (IS_WIN) {
+  process.env.PATH = repairWindowsPath(process.env.PATH, { env: process.env, platform: 'win32' })
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SHELL_ROOT = resolve(__dirname, '..')
@@ -194,7 +200,10 @@ function main() {
   const appPath = SHELL_ROOT
   const args = [...extraArgs, appPath]
   const env = { ...process.env }
-  if (config.launcher?.nodeBinDir && !env.PATH?.startsWith(config.launcher.nodeBinDir)) {
+  // Windows：补齐 System32 / WindowsPowerShell\v1.0 后再前插 nodeBinDir（issue IL5VIJ）。
+  if (IS_WIN) {
+    env.PATH = repairWindowsPath(env.PATH, { nodeBinDir: config.launcher?.nodeBinDir || '', env: process.env })
+  } else if (config.launcher?.nodeBinDir && !env.PATH?.startsWith(config.launcher.nodeBinDir)) {
     env.PATH = `${config.launcher.nodeBinDir}${DELIM}${env.PATH || ''}`
   }
 

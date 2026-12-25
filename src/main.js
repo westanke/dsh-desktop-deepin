@@ -43,17 +43,26 @@ import {
 } from './task-events.js'
 import { randomUUID } from 'node:crypto'
 import { checkForUpdate, downloadDeb, buildInstallMessage } from './update.js'
-import { spawnSync } from 'node:child_process'
 import {
   fetchLatestKernelVersion, isKernelUpdateAvailable, parseKernelVersion,
   kernelUpdateMessage, kernelUpToDateMessage, kernelCheckFailedMessage, kernelUpdatedMessage,
+  kernelUpdateFailedMessage, kernelVerifyFailedMessage,
+  runKernelUpdateScript,
 } from './kernel-update.js'
+import { buildTrayMenuTemplate } from './tray-menu.js'
+import { repairWindowsPath, systemBin } from './win-system.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SHELL_ROOT = join(__dirname, '..')
 const RENDERER_ROOT = join(SHELL_ROOT, 'renderer')
 const START_URL = 'dsh-app://app/'
 const LOADING_URL = 'dsh-app://shell/loading.html'
+// 与 tools/installer.nsi 的 APP_ID、快捷方式 System.AppUserModel.ID 保持一致（IL5VP5）：
+// 必须在显示任何 UI 之前设置，Windows 任务栏才会把窗口归到 app.ico 对应的应用组。
+const APP_USER_MODEL_ID = 'dsh-deepin-shell'
+if (isWindows() && typeof app.setAppUserModelId === 'function') {
+  app.setAppUserModelId(APP_USER_MODEL_ID)
+}
 
 // ── 单实例 + 独立 userData（issue IL3QIA 续三问题二）──────────────────
 // 没有单实例锁时，用户因界面未显示而反复双击 → 多个 Electron 主进程争用默认
@@ -102,6 +111,7 @@ let restartPolicy = null
 let kernelStartToken = 0 // 每次启动自增，用于 isCurrent 判定
 let shuttingDown = false
 let appBusy = false
+let kernelUpdateInProgress = false
 const recoveryTimes = []
 /** @type {WebSocket|null} 账号流连接（登录时自动打开系统浏览器） */
 let accountSocket = null
@@ -741,71 +751,117 @@ function localKernelVersion() {
  * 只在用户点击时联网，不做后台轮询。
  */
 async function checkKernelUpdate() {
-  const current = localKernelVersion()
-  if (!current) {
-    await dialog.showMessageBox({
-      type: 'warning', title: '检查内核更新',
-      message: '未找到可运行的 dsh 内核，无法检查版本。请先启动一次内核或运行运行时自举。',
-      buttons: ['好'],
-    })
-    return
-  }
-  const result = await fetchLatestKernelVersion()
-  if (!result.version) {
-    await dialog.showMessageBox({
-      type: 'warning', title: '检查内核更新',
-      message: kernelCheckFailedMessage(result.error), buttons: ['好'],
-    })
-    return
-  }
-  const latest = result.version
-  if (!isKernelUpdateAvailable(latest, current)) {
-    await dialog.showMessageBox({
-      type: 'info', title: '检查内核更新',
-      message: kernelUpToDateMessage(current), buttons: ['好的'],
-    })
-    return
-  }
-
-  const answer = await dialog.showMessageBox({
-    type: 'info', title: '发现内核新版本',
-    message: kernelUpdateMessage({ current, latest }),
-    buttons: ['更新', '稍后'], defaultId: 0, cancelId: 1,
-  })
-  if (answer.response !== 0) return
-
-  // 停当前内核，避免 Windows 上文件被占用、Linux 上旧进程继续占用端口。
-  stage('正在更新内核…')
-  try { if (kernel) await kernel.stop() } catch { /* 停止失败也继续尝试更新 */ }
-  const win = isWindows()
-  const script = win
-    ? join(SHELL_ROOT, 'tools', 'bootstrap.ps1')
-    : join(SHELL_ROOT, 'tools', 'bootstrap.sh')
-  const args = win
-    ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'update-dsh']
-    : [script, 'update-dsh']
-  const cmd = win ? 'powershell.exe' : 'bash'
-  let rc = 1
+  if (kernelUpdateInProgress) return
+  kernelUpdateInProgress = true
   try {
-    rc = spawnSync(cmd, args, { cwd: SHELL_ROOT, stdio: 'inherit', env: process.env }).status ?? 1
-  } catch (error) {
-    showError(`启动内核更新失败：${String(error?.message ?? error)}`)
-  }
-  if (rc !== 0) {
-    await dialog.showMessageBox({
-      type: 'warning', title: '内核更新失败',
-      message: '内核更新未成功，请检查网络后重试。原内核将尝试重新启动。', buttons: ['好'],
+    const current = localKernelVersion()
+    if (!current) {
+      await dialog.showMessageBox({
+        type: 'warning', title: '检查内核更新',
+        message: '未找到可运行的 dsh 内核，无法检查版本。请先启动一次内核或运行运行时自举。',
+        buttons: ['好'],
+      })
+      return
+    }
+    const result = await fetchLatestKernelVersion()
+    if (!result.version) {
+      await dialog.showMessageBox({
+        type: 'warning', title: '检查内核更新',
+        message: kernelCheckFailedMessage(result.error), buttons: ['好'],
+      })
+      return
+    }
+    const latest = result.version
+    if (!isKernelUpdateAvailable(latest, current)) {
+      await dialog.showMessageBox({
+        type: 'info', title: '检查内核更新',
+        message: kernelUpToDateMessage(current), buttons: ['好的'],
+      })
+      return
+    }
+
+    const answer = await dialog.showMessageBox({
+      type: 'info', title: '发现内核新版本',
+      message: kernelUpdateMessage({ current, latest }),
+      buttons: ['更新', '稍后'], defaultId: 0, cancelId: 1,
     })
-  } else {
-    try { config = reloadConfig() } catch { /* 继续用旧配置重启 */ }
-  }
-  // 无论更新成功与否都尝试把内核拉起来，避免用户停在无内核状态。
-  if (!shuttingDown) launchKernel().catch((error) => showError(String(error?.message ?? error)))
-  if (rc === 0) {
-    await dialog.showMessageBox({
-      type: 'info', title: '内核已更新',
-      message: kernelUpdatedMessage(latest), buttons: ['好的'],
-    })
+    if (answer.response !== 0) return
+
+    // 专用日志（追加，不清空）：bootstrap.log 里还混着启动自举，更新失败现场单独留档。
+    const logDir = join(homedir(), '.dsh-desktop')
+    const logPath = join(logDir, 'kernel-update.log')
+    try {
+      mkdirSync(logDir, { recursive: true })
+      writeFileSync(logPath, `\n===== ${new Date().toISOString()} 更新内核 ${current} → ${latest} =====\n`, 'utf8')
+    } catch { /* 日志目录不可写时仍继续更新，只影响诊断信息 */ }
+
+    // 停当前内核，避免 Windows 上文件被占用、Linux 上旧进程继续占用端口。
+    stage('正在更新内核…')
+    try {
+      if (kernel) await kernel.stop()
+    } catch { /* 停止失败也继续尝试更新 */ }
+
+    const win = isWindows()
+    const script = win
+      ? join(SHELL_ROOT, 'tools', 'bootstrap.ps1')
+      : join(SHELL_ROOT, 'tools', 'bootstrap.sh')
+    const args = win
+      ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'update-dsh']
+      : [script, 'update-dsh']
+    // Windows 下按名字 spawn powershell.exe 在裁剪后的 PATH 里会 ENOENT（IL5VIJ）：
+    // 解析到 System32\WindowsPowerShell\v1.0 下的绝对路径，并补齐子进程 PATH。
+    const cmd = win ? (systemBin('powershell.exe', { env: process.env }) ?? 'powershell.exe') : 'bash'
+    const updateEnv = {
+      ...process.env,
+      PATH: repairWindowsPath(process.env.PATH, {
+        nodeBinDir: config.launcher?.nodeBinDir || '',
+        env: process.env,
+      }),
+    }
+    const run = await runKernelUpdateScript({ cmd, args, cwd: SHELL_ROOT, logPath, env: updateEnv })
+
+    let failure = null
+    if (!run.ok) {
+      failure = kernelUpdateFailedMessage({ error: run.error, logPath })
+    } else {
+      // 关键：不能只凭脚本退出码报成功。必须重新读配置并核对实际版本——
+      // 机器存在多份内核时，旧实现可能只更新了另一份，导致「更新成功」却仍是旧版。
+      let after = null
+      try {
+        config = reloadConfig()
+        after = localKernelVersion()
+      } catch { /* 继续用旧配置重启 */ }
+      if (isKernelUpdateAvailable(latest, after)) {
+        failure = kernelVerifyFailedMessage({ current: after, latest, logPath })
+      }
+    }
+
+    if (!failure) {
+      // 等内核真正起来再报成功，避免「提示已更新」后紧接着跳到错误页。
+      try {
+        if (!shuttingDown) await launchKernel()
+      } catch (error) {
+        failure = kernelUpdateFailedMessage({
+          error: `内核重启失败：${String(error?.message ?? error)}`, logPath,
+        })
+      }
+    } else {
+      // 无论更新成功与否都尝试把内核拉起来，避免用户停在无内核状态。
+      if (!shuttingDown) launchKernel().catch((error) => showError(String(error?.message ?? error)))
+    }
+
+    if (failure) {
+      await dialog.showMessageBox({
+        type: 'warning', title: '内核更新失败', message: failure, buttons: ['好'],
+      })
+    } else {
+      await dialog.showMessageBox({
+        type: 'info', title: '内核已更新',
+        message: kernelUpdatedMessage(latest), buttons: ['好的'],
+      })
+    }
+  } finally {
+    kernelUpdateInProgress = false
   }
 }
 
@@ -842,17 +898,24 @@ function buildTray() {
       return
     }
     tray = new Tray(iconPath)
-    const menu = Menu.buildFromTemplate([
-      { label: '显示 / 隐藏窗口', accelerator: config.tray?.summonAccelerator, click: () => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) mainWindow.hide()
-        else showMainWindow()
-      } },
-      { type: 'separator' },
-      { label: '检查更新', click: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) } },
-      { label: '检查内核更新', click: () => { checkKernelUpdate().catch((error) => showError(String(error?.message ?? error))) } },
-      { label: '重新加载', click: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload() } },
-      { label: '退出', click: () => { shuttingDown = true; app.quit() } },
-    ])
+    const template = buildTrayMenuTemplate({
+      shellRoot: SHELL_ROOT,
+      accelerator: config.tray?.summonAccelerator,
+      actions: {
+        toggleWindow: () => {
+          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) mainWindow.hide()
+          else showMainWindow()
+        },
+        checkUpdate: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) },
+        checkKernelUpdate: () => { checkKernelUpdate().catch((error) => showError(String(error?.message ?? error))) },
+        reload: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload() },
+        quit: () => { shuttingDown = true; app.quit() },
+      },
+      onError: (message) => {
+        dialog.showMessageBox({ type: 'warning', title: '开机启动设置失败', message, buttons: ['好'] }).catch(() => {})
+      },
+    })
+    const menu = Menu.buildFromTemplate(template)
     tray.setToolTip('DeepSeek Harness 桌面版')
     tray.setContextMenu(menu)
     // Windows 常用左键单击/双击托盘图标唤回窗口；Electron 不会因设了右键菜单就自动处理左键。

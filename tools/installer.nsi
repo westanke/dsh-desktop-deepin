@@ -55,6 +55,12 @@ Section "Install (required)" SEC_MAIN
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\诊断控制台.lnk" "$INSTDIR\launcher.vbs" "console" "$INSTDIR\resources\win\app.ico" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\resources\win\app.ico" 0
 
+  ; 任务栏图标归属（IL5VP5）：给主快捷方式写 System.AppUserModel.ID，
+  ; 与 src/main.js 的 app.setAppUserModelId('${APP_ID}') 一致，
+  ; 这样任务栏按钮使用 app.ico 而不是通用的 Electron/WScript 图标。
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\tools\set-shortcut-appid.ps1" -AppId "${APP_ID}" -Shortcut "$DESKTOP\${APP_NAME}.lnk" -Shortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"'
+  Pop $0
+
   ; 安装末尾后台预下载运行时（国内源、静默、失败不阻断启动）。
   ; /D 开关 DSH_NO_PREDOWNLOAD=1 可跳过（离线/批量部署场景）。
   !ifndef DSH_NO_PREDOWNLOAD

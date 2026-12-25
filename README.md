@@ -279,3 +279,19 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 4. 用户点「更新」→ 停当前内核 → 用国内源 `npm install -g @deepseek-ai/dsh@latest` 装到私有目录 → 重载配置 → 自动重启内核生效；点「稍后」则不动。
 
 只在用户点击时联网，不做后台轮询。全程国内源（与运行时自举同源），失败有明确提示且会尝试把内核重新拉起，不会让用户停在无内核状态。安装时显式带 `--allow-scripts` 允许 node-pty/koffi 等原生模块脚本，不依赖用户 npmrc。核心逻辑见 `src/kernel-update.js`，菜单接线见 `src/main.js` 的 `checkKernelUpdate`。
+
+**更新落点与校验**：本机可能存在多份 `@deepseek-ai/dsh`（首次自举装进 `node-vX`，后续更新装进 `npm-global`）。`bootstrap.sh update-dsh` 会从配置 `systemDsh` 反推实际在用的 npm prefix 并就地更新，避免「检测到新版、提示更新成功、重启后仍是旧版」；主进程改为异步执行（不阻塞 GUI），安装后重读版本并核对是否真的达到最新版，再等内核重启完成才报成功。更新全程输出追加到 `~/.dsh-desktop/kernel-update.log`（Windows 为安装根 `dsh.log`），失败弹窗会给出日志路径。
+
+## 16. 托盘「开机启动」开关
+
+托盘右键菜单提供「开机启动」勾选项：勾选即开启，取消即关闭，状态随当前系统配置显示。
+
+- Linux / Deepin / UOS：写删 `~/.config/autostart/dsh-deepin-shell.desktop`（XDG autostart，Exec 指向 `/usr/bin/dsh-deepin-shell` 或包内启动包装脚本，不需要 root）。
+- Windows：写删 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的「DeepSeek Harness 桌面壳」值，指向静默启动器 `launcher.vbs`（无黑框）。
+
+写入失败会回滚勾选状态并弹窗提示原因。逻辑见 `src/autostart.js` 与 `src/tray-menu.js`。
+
+## 17. Windows 启动链路与任务栏图标修复
+
+- **PATH 补齐（IL5VIJ）**：开机启动链传入的 PATH 可能只含私有 node 目录，导致 `powershell.exe` / `taskkill.exe` 按名字启动 ENOENT。`launcher.bat`、`tools/launch.js` 与内核更新子进程都会补齐 `%SystemRoot%\System32`、`%SystemRoot%\System32\WindowsPowerShell\v1.0` 等系统目录；`src/win-system.js` 的 `systemBin()` 直接解析系统命令绝对路径（含 `System32\WindowsPowerShell\v1.0\powershell.exe`）。
+- **任务栏图标（IL5VP5）**：`src/main.js` 在显示 UI 前调用 `app.setAppUserModelId('dsh-deepin-shell')`，安装器用 `tools/set-shortcut-appid.ps1` 给桌面/开始菜单快捷方式写入相同的 `System.AppUserModel.ID`，任务栏按钮因此使用 `app.ico` 而非通用 Electron/WScript 图标。

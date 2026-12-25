@@ -12,6 +12,10 @@
  * @module kernel-update
  */
 
+import { spawn } from 'node:child_process'
+import { openSync, closeSync } from 'node:fs'
+import { repairWindowsPath } from './win-system.js'
+
 /** dsh 内核包名与国内源（与 bootstrap 的 NPM_REGISTRY 同源）。 */
 export const KERNEL_PACKAGE = '@deepseek-ai/dsh'
 export const KERNEL_REGISTRY = 'https://registry.npmmirror.com'
@@ -131,4 +135,65 @@ export function kernelCheckFailedMessage(error) {
  */
 export function kernelUpdatedMessage(latest) {
   return `dsh 内核已更新到 v${latest} 并重新启动。`
+}
+
+/** 安装脚本报成功但重启后版本未变：不能把这种「假成功」告诉用户。 */
+export function kernelVerifyFailedMessage({ current, latest, logPath }) {
+  return `内核更新未完成：当前仍为 v${current ?? '未知'}，期望 v${latest}。\n` +
+    `请查看更新日志：${logPath}\n原内核将尝试重新启动。`
+}
+
+/** 安装脚本失败或内核重启失败：给出日志路径便于定位。 */
+export function kernelUpdateFailedMessage({ error, logPath }) {
+  return `内核更新失败：${error ?? '未知错误'}\n` +
+    `请查看更新日志：${logPath}\n原内核将尝试重新启动。`
+}
+
+/**
+ * 异步执行 update-dsh，避免 spawnSync 阻塞 Electron 主进程（GUI 假死）。
+ * 输出全部追加到专用日志；带超时，超时杀掉子进程并返回失败。
+ * @param {{cmd:string, args:string[], cwd:string, logPath:string, timeoutMs?:number}} opts
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+export function runKernelUpdateScript({ cmd, args, cwd, logPath, timeoutMs = 600000, env }) {
+  return new Promise((resolve) => {
+    let fd
+    try {
+      fd = openSync(logPath, 'a')
+    } catch (error) {
+      resolve({ ok: false, error: `无法写入更新日志：${String(error?.message ?? error)}` })
+      return
+    }
+    let child
+    try {
+      child = spawn(cmd, args, {
+        cwd,
+        env: env ?? { ...process.env, PATH: repairWindowsPath(process.env.PATH, { env: process.env }) },
+        stdio: ['ignore', fd, fd],
+        windowsHide: true,
+      })
+    } catch (error) {
+      closeSync(fd)
+      resolve({ ok: false, error: `无法启动更新脚本：${String(error?.message ?? error)}` })
+      return
+    }
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try { closeSync(fd) } catch { /* ignore */ }
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM') } catch { /* ignore */ }
+      finish({ ok: false, error: `更新脚本超时（${Math.round(timeoutMs / 1000)} 秒）` })
+    }, timeoutMs)
+    timer.unref?.()
+    child.on('error', (error) => finish({ ok: false, error: String(error?.message ?? error) }))
+    child.on('exit', (code, signal) => {
+      if (code === 0) finish({ ok: true })
+      else finish({ ok: false, error: `更新脚本退出码 ${code ?? 'null'}${signal ? `，信号 ${signal}` : ''}` })
+    })
+  })
 }
