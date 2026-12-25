@@ -12,10 +12,11 @@
  *   node tools/build-windows.mjs x64        # 只打一个
  *   NSIS_ROOT=<路径> node tools/build-windows.mjs   # 指定 nsis 解包根
  */
-import { cpSync, mkdirSync, existsSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { cpSync, mkdirSync, existsSync, rmSync, readFileSync, statSync, readdirSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { toCrLf, toLf } from './text-eol.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SHELL_ROOT = resolve(__dirname, '..')
@@ -77,6 +78,11 @@ for (const arch of ARCHS) {
     mkdirSync(dirname(dst), { recursive: true })
     cpSync(src, dst, { recursive: true })
   }
+  // 归一化换行：Windows 文本（.bat）必须是 CRLF，否则 cmd.exe 解析异常；
+  // shell 脚本必须 LF，否则 bash 报 `\r: command not found`。
+  // 仓库里已有 .gitattributes 兜底，但构建产物不依赖检出方式——
+  // 打包前统一改写，保证任何机器上打出的安装包内容一致。
+  normalizeLineEndings(staging)
   // 固定架构标记：bootstrap.ps1 优先读它，避免 WoW64 下自动检测选错架构。
   const { writeFileSync } = await import('node:fs')
   writeFileSync(join(staging, '.arch'), arch + '\n', 'utf8')
@@ -115,6 +121,24 @@ for (const arch of ARCHS) {
   if (res.status !== 0) fail(`makensis 编译 ${arch} 失败（退出码 ${res.status}）`)
   if (!existsSync(outPath)) fail(`makensis 未产出 ${outPath}`)
   log(`✔ ${outName} (${(statSync(outPath).size / 1024).toFixed(0)} KB)`)
+}
+
+/**
+ * 把暂存目录里的文本文件换行统一：
+ * .bat / .cmd / .ps1 → CRLF（Windows 文本），.sh → LF（POSIX 文本），其余原样。
+ */
+function normalizeLineEndings(dir) {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name)
+    const st = statSync(p)
+    if (st.isDirectory()) { normalizeLineEndings(p); continue }
+    const lower = name.toLowerCase()
+    const isWindowsText = lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.ps1')
+    if (!isWindowsText && !lower.endsWith('.sh')) continue
+    const raw = readFileSync(p)
+    const out = lower.endsWith('.sh') ? toLf(raw) : toCrLf(raw)
+    writeFileSync(p, out)
+  }
 }
 
 log('全部完成。产物在 release/ 目录。')
