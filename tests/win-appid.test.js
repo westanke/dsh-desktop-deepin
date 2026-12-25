@@ -38,3 +38,11 @@ test('IL5VIJ：启动器与内核停止链路均做了 Windows PATH / 绝对路�
   assert.match(main, /repairWindowsPath\(process\.env\.PATH/)
   assert.match(kp, /systemBin\('taskkill\.exe'/)
 })
+
+test('IL5WOG：Windows 下载完成后拉起安装程序并退出旧壳', () => {
+  const main = read('src/main.js')
+  assert.match(main, /buttons:\s*\['立即安装',\s*'稍后'\]/)
+  assert.match(main, /await shell\.openPath\(path\)/)
+  assert.match(main, /shuttingDown\s*=\s*true\s*\n\s*app\.quit\(\)/)
+  assert.match(main, /providerOwners:\s*updates\.providerOwners/)
+})

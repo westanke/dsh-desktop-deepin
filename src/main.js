@@ -639,8 +639,9 @@ function scheduleRestart() {
 /** 安装全中文应用菜单栏（覆盖 Electron 默认的英文 File/Edit/View）。 */
 
 /**
- * 「检查更新」：按 config.updates 依次查三平台 Release，发现新版则下载 deb，
- * 下载完弹窗给出 sudo apt install 的升级命令。全程绕过主动轮询，只在用户点击时联网。
+ * 「检查更新」：按 config.updates 依次查三平台 Release，发现新版则下载 deb/exe；
+ * Linux 弹窗给出 sudo apt install 命令，Windows 直接询问是否拉起 NSIS 安装程序。
+ * 全程绕过主动轮询，只在用户点击时联网。
  * 任一环节失败都给明确提示，不静默吞掉。
  */
 async function checkForUpdates() {
@@ -657,7 +658,7 @@ async function checkForUpdates() {
   }
   const providers = Array.isArray(updates.providers) && updates.providers.length
     ? updates.providers
-    : ['github', 'gitee', 'atomgit']
+    : ['gitee', 'github', 'atomgit']
   const owner = updates.owner || 'westanke'
   const repo = updates.repo || 'dsh-desktop-deepin'
 
@@ -665,6 +666,7 @@ async function checkForUpdates() {
   try {
     found = await checkForUpdate({
       providers, owner, repo, current, arch: process.arch, platform: process.platform,
+      providerOwners: updates.providerOwners,
     })
   } catch (error) {
     await dialog.showMessageBox({
@@ -706,16 +708,37 @@ async function checkForUpdates() {
       fileName: found.asset.name,
       fsImpl: { writeFileSync },
     })
-    await dialog.showMessageBox({
-      type: 'info',
-      title: '下载完成',
-      message: buildInstallMessage({ version: found.version, debPath: path, provider: found.provider, platform: process.platform }),
-      buttons: ['好的'],
+    const message = buildInstallMessage({
+      version: found.version, installerPath: path, provider: found.provider, platform: process.platform,
     })
-    // 给出可直接打开/执行的路子：复制命令到剪贴板。
+    if (win) {
+      const installAnswer = await dialog.showMessageBox({
+        type: 'info', title: '下载完成', message,
+        buttons: ['立即安装', '稍后'], defaultId: 0, cancelId: 1,
+      })
+      if (installAnswer.response !== 0) return
+      // ShellExecute 不依赖 PATH，GUI 进程可直接拉起 NSIS 安装界面。
+      const openError = await shell.openPath(path)
+      if (openError) {
+        await dialog.showMessageBox({
+          type: 'warning', title: '无法启动安装程序',
+          message: `无法启动安装程序：${openError}\n\n请手动双击运行：\n${path}`,
+          buttons: ['好'],
+        })
+        return
+      }
+      // 主动退出旧版，避免自升级时占用安装目录文件。
+      shuttingDown = true
+      app.quit()
+      return
+    }
+    await dialog.showMessageBox({
+      type: 'info', title: '下载完成', message, buttons: ['好的'],
+    })
+    // 给出可直接执行的 apt 命令：复制到剪贴板。
     try {
       const { clipboard } = await import('electron')
-      clipboard.writeText(win ? `"${path}"` : `sudo apt install ./${path}`)
+      clipboard.writeText(`sudo apt install ./${path}`)
     } catch { /* 剪贴板不可用时忽略，命令已在提示里给出 */ }
   } catch (error) {
     await dialog.showMessageBox({

@@ -11,6 +11,8 @@ import {
   downloadDeb,
   buildInstallMessage,
   DEFAULT_UPDATE_CONFIG,
+  DEFAULT_PROVIDER_OWNERS,
+  ownerForProvider,
 } from '../src/update.js'
 
 // ── 版本解析与比较 ────────────────────────────────────────────────────
@@ -107,6 +109,27 @@ test('checkForUpdate 跳过失败平台，全部无新版返回 null', async () 
   assert.equal(result, null)
 })
 
+test('checkForUpdate：AtomGit 用 westanke163，且默认国内源优先', async () => {
+  assert.deepEqual(DEFAULT_UPDATE_CONFIG.providers, ['gitee', 'github', 'atomgit'])
+  assert.equal(DEFAULT_PROVIDER_OWNERS.atomgit, 'westanke163')
+  assert.equal(ownerForProvider('atomgit', 'westanke'), 'westanke163')
+  assert.equal(ownerForProvider('gitee', 'westanke'), 'westanke')
+  assert.equal(ownerForProvider('atomgit', 'westanke', { atomgit: 'custom' }), 'custom')
+
+  const calls = []
+  const fetchImpl = async (url) => {
+    calls.push(url)
+    return jsonRes({ tag_name: 'v1.4.0', assets: [{ name: 'dsh-deepin-shell-1.4.0-win-x64-setup.exe', browser_download_url: 'http://atomgit/exe' }] })
+  }
+  const result = await checkForUpdate({
+    providers: ['atomgit'], owner: 'westanke', repo: 'dsh-desktop-deepin',
+    current: '1.3.1', arch: 'x64', platform: 'win32', fetchImpl,
+  })
+  assert.equal(result.provider, 'atomgit')
+  assert.equal(result.asset.url, 'http://atomgit/exe')
+  assert.match(calls[0], /api\.atomgit\.com\/api\/v5\/repos\/westanke163\/dsh-desktop-deepin/)
+})
+
 // ── 下载 ─────────────────────────────────────────────────────────────
 test('downloadDeb 落盘字节、回报进度（流式）', async () => {
   const body = 'abcde'
@@ -147,8 +170,22 @@ test('buildInstallMessage 含版本、路径、apt 命令、兼容说明', () =>
   assert.ok(msg.includes('deepseek-harness-desktop'))
 })
 
+test('buildInstallMessage：Windows 提示立即运行安装程序，兼容 installerPath 与旧 debPath', () => {
+  const msg = buildInstallMessage({
+    version: 'v1.4.0', installerPath: 'C:\\Users\\u\\.dsh-desktop\\updates\\setup.exe',
+    provider: 'gitee', platform: 'win32',
+  })
+  assert.match(msg, /是否立即运行安装程序/)
+  assert.match(msg, /setup\.exe/)
+  assert.match(msg, /更新源：gitee/)
+  const legacy = buildInstallMessage({
+    version: 'v1.4.0', debPath: 'C:\\setup.exe', platform: 'win32',
+  })
+  assert.match(legacy, /C:\\setup\.exe/)
+})
+
 test('DEFAULT_UPDATE_CONFIG 覆盖三平台且指向旧仓库名', () => {
-  assert.deepEqual(DEFAULT_UPDATE_CONFIG.providers, ['github', 'gitee', 'atomgit'])
+  assert.deepEqual(DEFAULT_UPDATE_CONFIG.providers, ['gitee', 'github', 'atomgit'])
   assert.equal(DEFAULT_UPDATE_CONFIG.repo, 'dsh-desktop-deepin')
   assert.equal(DEFAULT_UPDATE_CONFIG.enabled, true)
 })

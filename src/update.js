@@ -8,7 +8,8 @@
  *
  * 设计原则：
  *  - 核心逻辑全是纯函数，网络与文件系统通过参数注入，便于单测；
- *  - 更新源按 GitHub → Gitee → AtomGit 顺序降级，任一返回可用版本即可；
+ *  - 更新源默认国内优先（Gitee → GitHub → AtomGit），任一返回可用版本即可；
+ *    AtomGit 的 owner 与 Gitee/GitHub 不同（westanke163），按平台分别解析；
     - 只在用户主动点「检查更新」时联网，不做后台轮询；
  *  - 公开 Release API 即可查询，不需要 token（私有仓库才需要，本壳是公开的）。
  * @module update
@@ -88,6 +89,18 @@ export const PROVIDERS = Object.freeze({
     tagKey: 'tag_name',
   },
 })
+
+/** 各平台仓库 owner 差异（AtomGit 为 westanke163，其余为 westanke）。 */
+export const DEFAULT_PROVIDER_OWNERS = Object.freeze({
+  gitee: 'westanke',
+  github: 'westanke',
+  atomgit: 'westanke163',
+})
+
+/** 取指定平台实际使用的 owner：显式覆盖 > 平台默认 > 通用 owner。 */
+export function ownerForProvider(providerName, owner, providerOwners = {}) {
+  return providerOwners?.[providerName] ?? DEFAULT_PROVIDER_OWNERS[providerName] ?? owner
+}
 
 /**
  * 从 Release 资产里挑出匹配架构的 deb。
@@ -170,11 +183,13 @@ export function parseRelease(release, provider, arch = 'x64', platform = 'linux'
  * @param {string} [options.platform] - 'linux' / 'win32'，默认 linux
  * @returns {Promise<{provider: string, version: string, asset: {name: string, url: string}}|null>}
  */
-export async function checkForUpdate({ providers, owner, repo, current, arch = 'x64', fetchImpl = fetch, platform = 'linux' }) {
+export async function checkForUpdate({
+  providers, owner, repo, current, arch = 'x64', fetchImpl = fetch, platform = 'linux', providerOwners = {},
+}) {
   for (const providerName of providers) {
     const provider = PROVIDERS[providerName]
     if (!provider) continue
-    const url = provider.latestUrl(owner, repo)
+    const url = provider.latestUrl(ownerForProvider(providerName, owner, providerOwners), repo)
     try {
       const res = await fetchImpl(url)
       if (!res?.ok) continue
@@ -242,18 +257,19 @@ export async function downloadDeb({ url, destDir, fileName, fetchImpl = fetch, f
  *
  * @param {object} info
  * @param {string} info.version - 目标版本
- * @param {string} info.debPath - 已下载 deb 的绝对路径
+ * @param {string} info.installerPath - 已下载安装包的绝对路径（兼容旧参数名 debPath）
  * @param {string} [info.provider] - 来源平台
  * @param {string} [info.platform] - 'linux' / 'win32'，默认 linux
  * @returns {string}
  */
-export function buildInstallMessage({ version, debPath, provider, platform = 'linux' }) {
+export function buildInstallMessage({ version, installerPath, debPath, provider, platform = 'linux' }) {
+  const target = installerPath ?? debPath
   const from = provider ? `\n\n更新源：${provider}` : ''
   if (platform === 'win32') {
-    return `已下载新版 v${version}。\n\n请双击运行下载的安装包完成升级：\n\n  ${debPath}${from}\n\n` +
+    return `已下载新版 v${version}。\n\n是否立即运行安装程序完成升级？\n\n  ${target}${from}\n\n` +
       '升级会保留你的会话、配置与凭据。'
   }
-  return `已下载新版 v${version}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install ./${debPath}${from}\n\n` +
+  return `已下载新版 v${version}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install ./${target}${from}\n\n` +
     '升级会保留你的会话、配置与凭据；旧的 deepseek-harness-desktop 包会被自动替换。'
 }
 
@@ -264,7 +280,8 @@ export function buildInstallMessage({ version, debPath, provider, platform = 'li
  */
 export const DEFAULT_UPDATE_CONFIG = Object.freeze({
   enabled: true,
-  providers: ['github', 'gitee', 'atomgit'],
+  providers: ['gitee', 'github', 'atomgit'],
+  providerOwners: { atomgit: 'westanke163' },
   owner: 'westanke',
   repo: 'dsh-desktop-deepin',
   autoDownload: true,
