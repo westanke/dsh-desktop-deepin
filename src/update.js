@@ -271,7 +271,9 @@ export function buildInstallMessage({ version, installerPath, debPath, provider,
       '升级会保留你的会话、配置与凭据。'
   }
   // target 是绝对路径，不能拼 "./"——否则会变成相对当前目录的 ".//home/..."。
-  return `已下载新版 v${displayVersion}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install "${target}"${from}\n\n` +
+  // 主路径是拉起系统图形包安装器（等同于用户双击 deb）；命令作为「安装器没起来时」的兜底保留。
+  return `已下载新版 v${displayVersion}。\n\n即将打开系统软件包安装器完成升级（与双击该 deb 文件一致）：\n\n  ${target}${from}\n\n` +
+    `若安装器没有自动打开，可在终端执行：\n  sudo apt install "${target}"\n\n` +
     '升级会保留你的会话、配置与凭据；旧的 deepseek-harness-desktop 包会被自动替换。'
 }
 

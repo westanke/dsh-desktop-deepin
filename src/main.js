@@ -44,6 +44,11 @@ import {
 import { randomUUID } from 'node:crypto'
 import { checkForUpdate, downloadDeb, buildInstallMessage, resolveUpdateOptions } from './update.js'
 import {
+  DEB_INSTALL_MODES, resolveDebInstallPlan, buildManualInstallCommand,
+  commandExists, compareVersions, runDebInstall,
+} from './deb-install.js'
+import { spawnSync } from 'node:child_process'
+import {
   fetchLatestKernelVersion, isKernelUpdateAvailable, parseKernelVersion,
   kernelUpdateMessage, kernelUpToDateMessage, kernelCheckFailedMessage, kernelUpdatedMessage,
   kernelUpdateFailedMessage, kernelVerifyFailedMessage,
@@ -728,14 +733,7 @@ async function checkForUpdates() {
       app.quit()
       return
     }
-    await dialog.showMessageBox({
-      type: 'info', title: '下载完成', message, buttons: ['好的'],
-    })
-    // 给出可直接执行的 apt 命令：复制到剪贴板。
-    try {
-      const { clipboard } = await import('electron')
-      clipboard.writeText(`sudo apt install "${path}"`)
-    } catch { /* 剪贴板不可用时忽略，命令已在提示里给出 */ }
+    await installDownloadedDeb({ path, version: found.version, provider: found.provider, message })
   } catch (error) {
     await dialog.showMessageBox({
       type: 'warning', title: '下载失败',
@@ -743,6 +741,115 @@ async function checkForUpdates() {
       buttons: ['好'],
     })
   }
+}
+
+/**
+ * 把下载好的 deb 装上去：体验等同于用户自己双击这个 deb 文件。
+ *
+ * 首选系统的图形包安装器（Deepin/UOS 的「软件包安装器」、Debian/Ubuntu 的 GDebi）——
+ * 双击 deb 时系统拉起的就是它，密码由 polkit 弹窗输入，不需要用户开终端敲命令。
+ * 没有图形安装器时退到 pkexec（同样是 polkit 弹密码框，仍免终端），
+ * 再不行才给出手动命令。
+ *
+ * @param {object} opts
+ * @param {string} opts.path - 已下载的 deb 绝对路径
+ * @param {string} opts.version - 目标版本
+ * @param {string} [opts.provider] - 更新源
+ * @param {string} [opts.message] - 下载完成提示正文
+ */
+async function installDownloadedDeb({ path, version, provider, message }) {
+  const plan = resolveDebInstallPlan({ lookup: (name) => (commandExists(name) ? name : null) })
+  if (plan.mode === DEB_INSTALL_MODES.MANUAL) {
+    // 没有任何图形安装器：退回到「给命令 + 复制到剪贴板」。
+    await dialog.showMessageBox({
+      type: 'info', title: '下载完成', message, buttons: ['好的'],
+    })
+    try {
+      const { clipboard } = await import('electron')
+      clipboard.writeText(buildManualInstallCommand(path))
+    } catch { /* 剪贴板不可用时忽略，命令已在提示里给出 */ }
+    return
+  }
+
+  const answer = await dialog.showMessageBox({
+    type: 'info',
+    title: '下载完成',
+    message: `${message}\n\n现在打开「${plan.label}」完成升级？（等同于双击该 deb 文件，密码在系统弹窗中输入）`,
+    buttons: ['立即安装', '稍后'],
+    defaultId: 0, cancelId: 1,
+  })
+  if (answer.response !== 0) {
+    // 用户选择稍后：仍把命令复制到剪贴板，方便随时手动装。
+    try {
+      const { clipboard } = await import('electron')
+      clipboard.writeText(buildManualInstallCommand(path))
+    } catch { /* 忽略 */ }
+    return
+  }
+
+  try {
+    await runDebInstall(plan, path)
+  } catch (error) {
+    await dialog.showMessageBox({
+      type: 'warning', title: '无法启动安装器',
+      message: `启动「${plan.label}」失败：${String(error?.message ?? error)}\n\n请手动执行：\n${buildManualInstallCommand(path)}`,
+      buttons: ['好'],
+    })
+    return
+  }
+  // 安装器已拉起：提示用户完成后重启应用。
+  await dialog.showMessageBox({
+    type: 'info',
+    title: '安装器已打开',
+    message: `请在「${plan.label}」窗口中确认并输入密码完成升级。\n\n安装完成后重新启动本应用即可使用 ${version}。`,
+    buttons: ['好的'],
+  })
+  // 后台盯着已装版本：装完直接问要不要重启，省得用户自己判断。
+  watchUpgradeApplied(version)
+}
+
+/**
+ * 读已安装的壳版本（dpkg），读不到返回 null。
+ * @returns {string | null}
+ */
+function installedShellVersion() {
+  try {
+    const res = spawnSync('dpkg-query', ['-W', '-f=${Version}', 'dsh-deepin-shell'], { encoding: 'utf8' })
+    if (res.status !== 0) return null
+    const value = String(res.stdout ?? '').trim()
+    return value || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 轮询已装版本，装到目标版本后询问是否立即重启应用。
+ *
+ * 图形安装器是独立进程，壳这边拿不到它的退出码，只能看系统里的包版本。
+ * @param {string} version - 目标版本（可带 v 前缀）
+ */
+function watchUpgradeApplied(version, { timeoutMs = 30 * 60 * 1000, intervalMs = 3000 } = {}) {
+  const target = String(version ?? '').replace(/^v/i, '')
+  const deadline = Date.now() + timeoutMs
+  const timer = setInterval(() => {
+    if (shuttingDown) { clearInterval(timer); return }
+    if (Date.now() > deadline) { clearInterval(timer); return }
+    const current = installedShellVersion()
+    if (!current || compareVersions(current, target) < 0) return
+    clearInterval(timer)
+    dialog.showMessageBox({
+      type: 'info', title: '升级完成',
+      message: `已升级到 v${current}。是否立即重启应用？`,
+      buttons: ['立即重启', '稍后'], defaultId: 0, cancelId: 1,
+    }).then((answer) => {
+      if (answer.response !== 0) return
+      shuttingDown = true
+      app.relaunch()
+      app.quit()
+    }).catch(() => {})
+  }, intervalMs)
+  timer.unref?.()
 }
 
 /** 重新读取配置（更新内核后重载路径用）。 */

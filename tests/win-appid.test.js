@@ -50,8 +50,24 @@ test('IL5WOG：Windows 下载完成后拉起安装程序并退出旧壳', () => 
 test('UOS/Linux：apt 命令用绝对路径不带 ./，内核更新用 systemBash 与 PATH 兜底', () => {
   const main = read('src/main.js')
   const launch = read('tools/launch.js')
-  assert.match(main, /clipboard\.writeText\(`sudo apt install "\$\{path\}"`\)/)
+  const debInstall = read('src/deb-install.js')
+  // 兜底命令改由 deb-install.js 统一生成（绝对路径、不带 ./）。
+  assert.match(main, /clipboard\.writeText\(buildManualInstallCommand\(path\)\)/)
+  assert.match(debInstall, /sudo apt install "\$\{debPath\}"/)
+  assert.doesNotMatch(debInstall, /sudo apt install "\.\/\$\{/)
   assert.match(main, /systemBash\(\)/)
   assert.match(main, /ensureUnixSystemPath\(process\.env\.PATH/)
   assert.match(launch, /ensureUnixSystemPath\(process\.env\.PATH\)/)
+})
+
+test('UOS/Linux：更新走系统图形包安装器，等同用户双击 deb', () => {
+  const main = read('src/main.js')
+  const debInstall = read('src/deb-install.js')
+  assert.match(debInstall, /deepin-deb-installer/)
+  assert.match(debInstall, /'gdebi'/)
+  assert.match(main, /resolveDebInstallPlan\(/)
+  assert.match(debInstall, /spawnImpl\(plan\.command, args, \{ detached: true/)
+  // 装完后盯着系统里的包版本，装好就问要不要重启。
+  assert.match(main, /dpkg-query/)
+  assert.match(main, /app\.relaunch\(\)/)
 })
