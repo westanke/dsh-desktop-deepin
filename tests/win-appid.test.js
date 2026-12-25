@@ -46,3 +46,12 @@ test('IL5WOG：Windows 下载完成后拉起安装程序并退出旧壳', () => 
   assert.match(main, /shuttingDown\s*=\s*true\s*\n\s*app\.quit\(\)/)
   assert.match(main, /providerOwners:\s*updates\.providerOwners/)
 })
+
+test('UOS/Linux：apt 命令用绝对路径不带 ./，内核更新用 systemBash 与 PATH 兜底', () => {
+  const main = read('src/main.js')
+  const launch = read('tools/launch.js')
+  assert.match(main, /clipboard\.writeText\(`sudo apt install "\$\{path\}"`\)/)
+  assert.match(main, /systemBash\(\)/)
+  assert.match(main, /ensureUnixSystemPath\(process\.env\.PATH/)
+  assert.match(launch, /ensureUnixSystemPath\(process\.env\.PATH\)/)
+})

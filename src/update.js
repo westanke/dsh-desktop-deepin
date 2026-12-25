@@ -264,12 +264,14 @@ export async function downloadDeb({ url, destDir, fileName, fetchImpl = fetch, f
  */
 export function buildInstallMessage({ version, installerPath, debPath, provider, platform = 'linux' }) {
   const target = installerPath ?? debPath
+  const displayVersion = String(version ?? '').replace(/^v/i, '')
   const from = provider ? `\n\n更新源：${provider}` : ''
   if (platform === 'win32') {
-    return `已下载新版 v${version}。\n\n是否立即运行安装程序完成升级？\n\n  ${target}${from}\n\n` +
+    return `已下载新版 v${displayVersion}。\n\n是否立即运行安装程序完成升级？\n\n  ${target}${from}\n\n` +
       '升级会保留你的会话、配置与凭据。'
   }
-  return `已下载新版 v${version}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install ./${target}${from}\n\n` +
+  // target 是绝对路径，不能拼 "./"——否则会变成相对当前目录的 ".//home/..."。
+  return `已下载新版 v${displayVersion}。\n\n请在终端执行以下命令完成升级：\n\n  sudo apt install "${target}"${from}\n\n` +
     '升级会保留你的会话、配置与凭据；旧的 deepseek-harness-desktop 包会被自动替换。'
 }
 

@@ -166,7 +166,9 @@ test('downloadDeb 落盘字节、回报进度（流式）', async () => {
 test('buildInstallMessage 含版本、路径、apt 命令、兼容说明', () => {
   const msg = buildInstallMessage({ version: 'v1.0.0', debPath: '/home/u/.dsh-desktop/updates/a.deb', provider: 'github' })
   assert.ok(msg.includes('v1.0.0'))
-  assert.ok(msg.includes('sudo apt install'))
+  assert.ok(msg.includes('sudo apt install "/home/u/.dsh-desktop/updates/a.deb"'))
+  assert.ok(!msg.includes('vv1.0.0'))
+  assert.ok(!msg.includes('./home/'))
   assert.ok(msg.includes('deepseek-harness-desktop'))
 })
 

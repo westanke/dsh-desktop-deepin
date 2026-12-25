@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 
 import { loadConfig } from './config.js'
-import { resolveTimezone, resolveDirectoryPicker, pickTerminal, pathDelimiter, runtimeDir, isWindows } from './platform.js'
+import { resolveTimezone, resolveDirectoryPicker, pickTerminal, pathDelimiter, runtimeDir, isWindows, ensureUnixSystemPath, systemBash } from './platform.js'
 import { detectKernel, detectRuntime, NODE_MIN, ELECTRON_MIN, kernelBinFromDsh } from './runtime-detect.js'
 import { buildKernelArgs, buildKernelEnv } from './kernel-args.js'
 import { KernelProcess, findFreePort } from './kernel-process.js'
@@ -738,7 +738,7 @@ async function checkForUpdates() {
     // 给出可直接执行的 apt 命令：复制到剪贴板。
     try {
       const { clipboard } = await import('electron')
-      clipboard.writeText(`sudo apt install ./${path}`)
+      clipboard.writeText(`sudo apt install "${path}"`)
     } catch { /* 剪贴板不可用时忽略，命令已在提示里给出 */ }
   } catch (error) {
     await dialog.showMessageBox({
@@ -833,13 +833,15 @@ async function checkKernelUpdate() {
       : [script, 'update-dsh']
     // Windows 下按名字 spawn powershell.exe 在裁剪后的 PATH 里会 ENOENT（IL5VIJ）：
     // 解析到 System32\WindowsPowerShell\v1.0 下的绝对路径，并补齐子进程 PATH。
-    const cmd = win ? (systemBin('powershell.exe', { env: process.env }) ?? 'powershell.exe') : 'bash'
+    const cmd = win ? (systemBin('powershell.exe', { env: process.env }) ?? 'powershell.exe') : systemBash()
     const updateEnv = {
       ...process.env,
-      PATH: repairWindowsPath(process.env.PATH, {
-        nodeBinDir: config.launcher?.nodeBinDir || '',
-        env: process.env,
-      }),
+      PATH: win
+        ? repairWindowsPath(process.env.PATH, {
+          nodeBinDir: config.launcher?.nodeBinDir || '',
+          env: process.env,
+        })
+        : ensureUnixSystemPath(process.env.PATH, { nodeBinDir: config.launcher?.nodeBinDir || '' }),
     }
     const run = await runKernelUpdateScript({ cmd, args, cwd: SHELL_ROOT, logPath, env: updateEnv })
 

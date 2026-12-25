@@ -20,7 +20,7 @@ import { homedir, platform } from 'node:os'
 
 import { loadConfig } from '../src/config.js'
 import { ensureKernel } from '../src/kernel-ensure.js'
-import { isWindows, pathDelimiter, runtimeDir } from '../src/platform.js'
+import { isWindows, pathDelimiter, runtimeDir, ensureUnixSystemPath } from '../src/platform.js'
 import { repairWindowsPath } from '../src/win-system.js'
 import { initLog, appendLog, logPath, formatLine } from '../src/win-log.js'
 
@@ -30,6 +30,9 @@ const DELIM = pathDelimiter(platform())
 // PATH，连 System32 都没有；先修复本进程 PATH，否则后面 spawn powershell/bash 都 ENOENT。
 if (IS_WIN) {
   process.env.PATH = repairWindowsPath(process.env.PATH, { env: process.env, platform: 'win32' })
+} else {
+  // Linux/UOS 同样可能继承被裁剪的 PATH，补齐 /usr/bin:/bin 保证 bootstrap.sh 可运行。
+  process.env.PATH = ensureUnixSystemPath(process.env.PATH)
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -203,8 +206,8 @@ function main() {
   // Windows：补齐 System32 / WindowsPowerShell\v1.0 后再前插 nodeBinDir（issue IL5VIJ）。
   if (IS_WIN) {
     env.PATH = repairWindowsPath(env.PATH, { nodeBinDir: config.launcher?.nodeBinDir || '', env: process.env })
-  } else if (config.launcher?.nodeBinDir && !env.PATH?.startsWith(config.launcher.nodeBinDir)) {
-    env.PATH = `${config.launcher.nodeBinDir}${DELIM}${env.PATH || ''}`
+  } else {
+    env.PATH = ensureUnixSystemPath(env.PATH, { nodeBinDir: config.launcher?.nodeBinDir || '' })
   }
 
   log(`启动 Electron：${electron}`)

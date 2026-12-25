@@ -32,6 +32,25 @@ export function exeSuffix(platform = process.platform) {
 }
 
 /**
+ * Unix PATH 兜底：保证 /usr/bin、/bin 等系统目录存在，再按需前插 nodeBinDir。
+ * 与 Windows 的 repairWindowsPath 对称，防止上游裁剪 PATH 导致裸名 bash/node ENOENT。
+ */
+export function ensureUnixSystemPath(pathValue, { nodeBinDir = '', platform = process.platform } = {}) {
+  if (isWindows(platform)) return pathValue ?? ''
+  const parts = String(pathValue ?? '').split(':').filter(Boolean)
+  const systemDirs = ['/usr/bin', '/bin', '/usr/sbin', '/sbin']
+  return [...new Set([...(nodeBinDir ? [nodeBinDir] : []), ...parts, ...systemDirs])].join(':')
+}
+
+/** POSIX 下解析 bash 绝对路径（避免裁剪 PATH 时裸名 'bash' ENOENT）。 */
+export function systemBash({ exists = existsSync } = {}) {
+  for (const candidate of ['/bin/bash', '/usr/bin/bash']) {
+    try { if (exists(candidate)) return candidate } catch { /* 继续找 */ }
+  }
+  return 'bash'
+}
+
+/**
  * 用户覆盖份配置目录。
  * - Windows：%APPDATA%\dsh-deepin-shell\config.json（APPDATA 优先，退化到 home\AppData\Roaming）
  * - POSIX：~/.config/dsh-deepin-shell/config.json
