@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
 import {
   parseVersion,
   compareVersions,
@@ -13,6 +16,7 @@ import {
   DEFAULT_UPDATE_CONFIG,
   DEFAULT_PROVIDER_OWNERS,
   ownerForProvider,
+  resolveUpdateOptions,
 } from '../src/update.js'
 
 // ── 版本解析与比较 ────────────────────────────────────────────────────
@@ -190,4 +194,24 @@ test('DEFAULT_UPDATE_CONFIG 覆盖三平台且指向旧仓库名', () => {
   assert.deepEqual(DEFAULT_UPDATE_CONFIG.providers, ['gitee', 'github', 'atomgit'])
   assert.equal(DEFAULT_UPDATE_CONFIG.repo, 'dsh-desktop-deepin')
   assert.equal(DEFAULT_UPDATE_CONFIG.enabled, true)
+})
+
+test('resolveUpdateOptions：旧用户配置 enabled:false + 单数 provider 自动补齐新默认值', () => {
+  const legacy = resolveUpdateOptions({
+    enabled: false, provider: 'github', owner: 'westanke', repo: 'dsh-deepin-shell', autoDownload: false,
+  })
+  assert.equal(legacy.enabled, false)
+  assert.deepEqual(legacy.providers, ['gitee', 'github', 'atomgit'])
+  assert.deepEqual(legacy.providerOwners, { atomgit: 'westanke163' })
+  assert.equal(legacy.downloadDir, '~/.dsh-desktop/updates')
+  assert.equal(resolveUpdateOptions({ repo: 'dsh-deepin-shell' }).repo, 'dsh-desktop-deepin')
+  assert.deepEqual(resolveUpdateOptions(undefined).providers, DEFAULT_UPDATE_CONFIG.providers)
+  assert.deepEqual(resolveUpdateOptions({ providers: ['atomgit'] }).providers, ['atomgit'])
+})
+
+test('UOS 手动检查更新不被 updates.enabled=false 阻断，并每次重读用户配置', () => {
+  const main = read('src/main.js')
+  assert.match(main, /liveConfig = reloadConfig\(\)/)
+  assert.match(main, /resolveUpdateOptions\(liveConfig\.updates\)/)
+  assert.ok(!main.includes('自动更新已在配置中关闭'))
 })

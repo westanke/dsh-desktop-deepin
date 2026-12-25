@@ -58,6 +58,7 @@
   "updates": {
     "_comment": "检查更新：按 providers 顺序查三平台 Release，发现新版下载 deb/exe 到 downloadDir；Linux 提示 sudo apt install，Windows 可直接拉起安装程序。仓库地址沿用旧项目 dsh-desktop-deepin（代码已由本壳覆盖）。",
     "enabled": true,
+    "_comment_enabled": "是否启用自动更新；手动点「检查更新」始终可用，不受此项限制。",
     "_comment_providers": "更新源降级顺序：国内优先 Gitee → GitHub → AtomGit；某平台失败或无新版自动跳下一个。",
     "providers": ["gitee", "github", "atomgit"],
     "owner": "westanke",

@@ -42,7 +42,7 @@ import {
   extractSummary, extractTitle, composeNotification,
 } from './task-events.js'
 import { randomUUID } from 'node:crypto'
-import { checkForUpdate, downloadDeb, buildInstallMessage } from './update.js'
+import { checkForUpdate, downloadDeb, buildInstallMessage, resolveUpdateOptions } from './update.js'
 import {
   fetchLatestKernelVersion, isKernelUpdateAvailable, parseKernelVersion,
   kernelUpdateMessage, kernelUpToDateMessage, kernelCheckFailedMessage, kernelUpdatedMessage,
@@ -645,27 +645,23 @@ function scheduleRestart() {
  * 任一环节失败都给明确提示，不静默吞掉。
  */
 async function checkForUpdates() {
-  const updates = config.updates ?? {}
+  // 每次点击「检查更新」都重读用户配置：改完配置无需重启壳即可生效；
+  // 读失败退回内存中的启动配置，避免磁盘瞬时异常打断手动检查。
+  let liveConfig = config
+  try { liveConfig = reloadConfig() } catch { /* 用已加载的配置兜底 */ }
+  const updates = resolveUpdateOptions(liveConfig.updates)
   const current = app.getVersion()
-  if (updates.enabled === false) {
-    await dialog.showMessageBox({
-      type: 'info',
-      title: '检查更新',
-      message: `当前版本 v${current}。\n\n自动更新已在配置中关闭（updates.enabled=false）。`,
-      buttons: ['好的'],
-    })
-    return
-  }
-  const providers = Array.isArray(updates.providers) && updates.providers.length
-    ? updates.providers
-    : ['gitee', 'github', 'atomgit']
-  const owner = updates.owner || 'westanke'
-  const repo = updates.repo || 'dsh-desktop-deepin'
+  // updates.enabled 只表示是否启用自动更新；用户主动点「检查更新」时不应被它挡住。
+  // 旧版用户覆盖份里残留 enabled:false 也不会再让更新检查永久失效。
+  const disabledNote = updates.enabled === false
+    ? '\n\n（配置中 updates.enabled=false，此处仅为手动检查，未开启自动更新。）'
+    : ''
 
   let found
   try {
     found = await checkForUpdate({
-      providers, owner, repo, current, arch: process.arch, platform: process.platform,
+      providers: updates.providers, owner: updates.owner, repo: updates.repo,
+      current, arch: process.arch, platform: process.platform,
       providerOwners: updates.providerOwners,
     })
   } catch (error) {
@@ -679,7 +675,7 @@ async function checkForUpdates() {
   if (!found) {
     await dialog.showMessageBox({
       type: 'info', title: '已是最新版本',
-      message: `当前 v${current} 已是最新版本。`, buttons: ['好的'],
+      message: `当前 v${current} 已是最新版本。${disabledNote}`, buttons: ['好的'],
     })
     return
   }
@@ -687,7 +683,7 @@ async function checkForUpdates() {
   const answer = await dialog.showMessageBox({
     type: 'info',
     title: '发现新版本',
-    message: `发现新版本 ${found.version}（来源：${found.provider}）。\n是否现在下载？`,
+    message: `发现新版本 ${found.version}（来源：${found.provider}）。\n是否现在下载？${disabledNote}`,
     buttons: ['下载', '稍后'],
     defaultId: 0, cancelId: 1,
   })

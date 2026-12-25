@@ -2,7 +2,7 @@
  * 自动更新：查询三平台 Release、版本比较、下载 deb、组装安装提示。
  *
  * 本壳以 deb 形式发布（包名 dsh-deepin-shell，兼容旧 deepseek-harness-desktop），
- * Linux 上最稳的升级方式是下载新 deb 后 `sudo apt install ./新.deb`。所以这里
+ * Linux 上最稳的升级方式是下载新 deb 后 `sudo apt install "<绝对路径>"`。所以这里
  * 的「自动更新」= 检查 + 下载 + 提示安装，不做 electron-updater 那种原地覆盖
  * （自举 deb 形态下 electron-updater 不可靠）。
  *
@@ -289,3 +289,36 @@ export const DEFAULT_UPDATE_CONFIG = Object.freeze({
   autoDownload: true,
   downloadDir: '~/.dsh-desktop/updates',
 })
+
+/**
+ * 合并更新配置：以 v1.4.0 默认值为底，用户覆盖份里显式键优先。
+ *
+ * 用户配置是整段浅合并的，升级后旧版用户的 updates 段可能仍停留在
+ * `enabled:false` + 单数 `provider:"github"` 的旧形态，导致「检查更新」被
+ * 永久挡住或缺失 providers/downloadDir。这里按字段级补齐缺省值，
+ * 既尊重用户已有设置（例如 enabled:false 仅影响自动更新），又让手动
+ * 「检查更新」始终能拿到国内优先的更新源与下载目录。
+ *
+ * @param {Record<string, unknown>} [updates]
+ * @returns {typeof DEFAULT_UPDATE_CONFIG}
+ */
+export function resolveUpdateOptions(updates) {
+  const raw = updates && typeof updates === 'object' ? updates : {}
+  return {
+    ...DEFAULT_UPDATE_CONFIG,
+    ...raw,
+    // 旧版用户配置里的 repo 误写成新包名 dsh-deepin-shell（无 Release），
+    // 三平台发布仓库始终是 dsh-desktop-deepin，这里纠偏以免升级检查永久 404。
+    repo: raw.repo === 'dsh-deepin-shell' ? DEFAULT_UPDATE_CONFIG.repo : (raw.repo || DEFAULT_UPDATE_CONFIG.repo),
+    providers: Array.isArray(raw.providers) && raw.providers.length
+      ? raw.providers
+      : DEFAULT_UPDATE_CONFIG.providers,
+    providerOwners: {
+      ...DEFAULT_UPDATE_CONFIG.providerOwners,
+      ...(raw.providerOwners && typeof raw.providerOwners === 'object' ? raw.providerOwners : {}),
+    },
+    downloadDir: typeof raw.downloadDir === 'string' && raw.downloadDir
+      ? raw.downloadDir
+      : DEFAULT_UPDATE_CONFIG.downloadDir,
+  }
+}
