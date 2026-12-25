@@ -1,6 +1,6 @@
 {
   "name": "dsh-deepin-shell",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "面向 Deepin / UOS 的 Electron 桌面壳（从零重写，不沿用旧 dsh-desktop-deepin 代码）",
   "type": "module",

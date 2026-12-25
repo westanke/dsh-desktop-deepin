@@ -206,8 +206,8 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 
 - **它取代旧项目**：旧 `deepseek-harness-desktop` 包（v0.2.x）停止维护，新壳 deb 的包名是 `dsh-deepin-shell`，但声明了 `Provides/Replaces/Conflicts: deepseek-harness-desktop`。
 - **旧桌面能平滑升级到新版**：装了旧包的用户直接 `sudo apt install ./dsh-deepin-shell_<版本>_amd64.deb`，apt 会把旧包当作被替换，会话、配置与凭据（`~/.dsh`、`~/.dsh-desktop`）保留。
-- **自动更新（检查 + 下载 + 提示安装）**：应用菜单和托盘都有「检查更新」，按 `config.json` 的 `updates.providers`（GitHub → Gitee → AtomGit）依次查这三个仓库的 Release；发现比当前新的版本就下载 deb 到 `~/.dsh-desktop/updates/`，并把 `sudo apt install ./…` 命令复制到剪贴板、弹窗提示。Linux deb 形态下这是最稳的升级方式，不做 electron-updater 的原地覆盖。
-- 不想自动更新可在每用户覆盖份里把 `updates.enabled` 设为 `false`。
+- **自动更新（检查 + 下载 + 提示安装）**：应用菜单和托盘都有「检查更新」，按 `config.json` 的 `updates.providers`（国内优先 Gitee → GitHub → AtomGit）依次查这三个仓库的 Release；发现比当前新的版本就下载 deb 到 `~/.dsh-desktop/updates/`，并把 `sudo apt install "<绝对路径>"` 命令复制到剪贴板、弹窗提示。Linux deb 形态下这是最稳的升级方式，不做 electron-updater 的原地覆盖。
+- `updates.enabled` 只管**自动更新**；手动点「检查更新」永远可用，不受它影响。旧版用户覆盖份里残留的 `enabled:false`、单数 `provider`、误写的仓库名 `dsh-deepin-shell` 都会在读取时被自动补齐/纠偏，不会让更新检查永久失效或 404。
 
 自动更新逻辑见 `src/update.js`（纯函数 + 注入式网络/文件，可单测），接线见 `src/main.js` 的 `checkForUpdates`。
 
