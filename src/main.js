@@ -56,6 +56,11 @@ import {
 } from './kernel-update.js'
 import { buildTrayMenuTemplate } from './tray-menu.js'
 import { repairWindowsPath, systemBin } from './win-system.js'
+import { LAN_HOST_AUTO, LAN_PORT_SAME, pickLanAddress, startLanProxy, lanTrustedAuthority } from './lan-proxy.js'
+import {
+  PAIRING_REQUESTS_METHOD, DECIDE_PAIRING_METHOD, normalizePairingRequests,
+  buildPairingDecisionDialog, pairingResultText,
+} from './pairing-approval.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SHELL_ROOT = join(__dirname, '..')
@@ -128,6 +133,16 @@ const openedAttempts = new Set()
 let eventsSocket = null
 /** 任务事件流代次：重启内核时自增，旧连接的重连定时器据此停止 */
 let eventsWatchGeneration = 0
+/** @type {{host:string, port:number, url:string, close:()=>Promise<void>}|null} 局域网反代实例 */
+let lanProxy = null
+/** @type {string|null} 当前内核可信的局域网地址（--trusted-host） */
+let lanHost = null
+/** @type {Array<{id:string, code:string, display:string}>} 待批准配对请求 */
+let pendingPairings = []
+/** @type {NodeJS.Timeout|null} 配对请求轮询定时器 */
+let pairingPollTimer = null
+/** 已弹过通知的配对码，避免重复打扰 */
+const notifiedPairingCodes = new Set()
 /** 每个会话的 running 状态，用于判定 api-session/status true→false 完成跳变 */
 const sessionStates = new Map()
 /** 每个会话上次弹通知的时间戳，节流用（同一会话 60s 内不重复弹） */
@@ -319,6 +334,9 @@ function resolveKernelBinPath(dshPath) {
 async function launchKernel() {
   const token = ++kernelStartToken
   stage(STAGES.preparing)
+  await stopLanProxy()
+  refreshTrayMenu()
+  lanHost = null
 
   // 运行时探测。
   const electronCheck = detectRuntime({
@@ -361,12 +379,25 @@ async function launchKernel() {
   const port = await findFreePort('127.0.0.1')
   const binPath = resolveKernelBinPath(kernelCheck.path)
 
+  // 局域网入口（默认关闭）：内核继续绑 loopback，壳给内核加 --trusted-host，
+  // 再在单个具体局域网 IP 上反代到内核，本地与局域网同时可用。
+  const lanConfig = config.lan ?? {}
+  if (lanConfig.enabled === true) {
+    try {
+      lanHost = pickLanAddress({ configured: lanConfig.host ?? LAN_HOST_AUTO })?.host ?? null
+    } catch (error) {
+      throw new Error(`局域网入口配置有误：${error.message}`)
+    }
+    if (!lanHost) logBatcher.push('[lan] 未找到可用私有局域网地址，仅启用本地访问')
+  }
+
   const args = buildKernelArgs({
     binPath,
     port,
     profile: config.kernel?.profile ?? 'web',
     noOpen: config.kernel?.noOpen !== false,
     patchFiles: [patchPath],
+    trustedHosts: lanHost ? [lanTrustedAuthority(lanHost)] : [],
   })
   const env = buildKernelEnv({
     base: { ...process.env },
@@ -436,6 +467,19 @@ async function launchKernel() {
 
   protoState.kernelOrigin = origin
 
+  if (lanHost) {
+    try {
+      await startLanProxyForKernel({
+        host: lanHost,
+        kernelPort: Number(new URL(origin).port) || port,
+        requestedPort: lanConfig.port ?? LAN_PORT_SAME,
+      })
+      refreshTrayMenu()
+    } catch (error) {
+      logBatcher.push(`[lan] 局域网入口启动失败，本地访问不受影响：${error.message}`)
+    }
+  }
+
   // 账号流：登录时自动打开系统浏览器（issue #4 最后一环）。
   // 必须在 cookie 票据就位后连接——WS 端点靠 dsh-auth cookie 鉴权。
   startAccountWatch(origin)
@@ -459,6 +503,188 @@ async function launchKernel() {
     ).catch(() => {})
   }
   restartPolicy?.reset()
+}
+
+/** 关闭当前局域网反代（内核重启 / 退出时调用）。 */
+async function stopLanProxy() {
+  stopPairingPolling()
+  const proxy = lanProxy
+  lanProxy = null
+  if (proxy) await proxy.close().catch(() => {})
+}
+
+function stopPairingPolling() {
+  if (pairingPollTimer) {
+    clearInterval(pairingPollTimer)
+    pairingPollTimer = null
+  }
+  pendingPairings = []
+  notifiedPairingCodes.clear()
+  refreshTrayMenu()
+}
+
+/**
+ * 桌面壳网页被内核的 dshDesktop 分支隐藏了「设置 → 远程连接」及配对批准弹窗，
+ * 所以由壳以 owner cookie 轮询内核配对请求，并在托盘提供原生批准入口。
+ */
+function startPairingPolling(kernelStartId) {
+  stopPairingPolling()
+  let inFlight = false
+  const poll = async () => {
+    if (inFlight || kernelStartId !== kernelStartToken || shuttingDown || !lanProxy) return
+    const origin = protoState.kernelOrigin
+    const cookie = kernelTicket(protoState)
+    if (!origin || !cookie) return
+    inFlight = true
+    try {
+      const res = await remoteCall(origin, cookie, PAIRING_REQUESTS_METHOD, {})
+      if (kernelStartId !== kernelStartToken || shuttingDown) return
+      if (!res.ok) return
+      const requests = normalizePairingRequests(res.value)
+      const changed = requests.length !== pendingPairings.length
+        || requests.some((r, i) => r.id !== pendingPairings[i]?.id)
+      pendingPairings = requests
+      for (const req of requests) {
+        if (notifiedPairingCodes.has(req.code)) continue
+        notifiedPairingCodes.add(req.code)
+        if (Notification.isSupported()) {
+          new Notification({
+            title: 'DSH 局域网配对请求',
+            body: `配对码 ${req.display}：请在托盘「批准配对请求」中核对并允许/拒绝`,
+          }).show()
+        }
+      }
+      if (changed) refreshTrayMenu()
+    } finally {
+      inFlight = false
+    }
+  }
+  void poll()
+  pairingPollTimer = setInterval(poll, 3000)
+  pairingPollTimer.unref?.()
+}
+
+/** 托盘「批准配对请求」：核对配对码后调内核 decidePairing。 */
+async function approvePairingFromTray() {
+  const origin = protoState.kernelOrigin
+  const cookie = kernelTicket(protoState)
+  if (!origin || !cookie) {
+    showError('内核尚未就绪，无法处理配对请求')
+    return
+  }
+  const fresh = await remoteCall(origin, cookie, PAIRING_REQUESTS_METHOD, {})
+  if (!fresh.ok) {
+    showError(`读取配对请求失败：${fresh.error}`)
+    return
+  }
+  const requests = normalizePairingRequests(fresh.value)
+  pendingPairings = requests
+  refreshTrayMenu()
+  if (!requests.length) {
+    dialog.showMessageBox({
+      type: 'info', title: '局域网配对',
+      message: '当前没有待批准的配对请求',
+      detail: '在局域网设备的浏览器打开本机的局域网地址并申请配对后，这里会出现配对码。',
+      buttons: ['好'],
+    }).catch(() => {})
+    return
+  }
+  let request = requests[0]
+  if (requests.length > 1) {
+    const choice = await dialog.showMessageBox({
+      type: 'question', title: '选择要处理的配对请求',
+      message: '有多个待批准的配对请求，请选择其中一个：',
+      buttons: [...requests.map((r) => r.display), '取消'], cancelId: requests.length,
+    })
+    if (choice.response === requests.length) return
+    request = requests[choice.response]
+  }
+  const answer = await dialog.showMessageBox(buildPairingDecisionDialog(request))
+  if (answer.response === 2) return
+  const decision = answer.response === 0 ? 'allow' : 'deny'
+  const result = await remoteCall(origin, cookie, DECIDE_PAIRING_METHOD, { id: request.id, decision })
+  const text = result.ok ? pairingResultText(result.value) : `批准失败：${result.error}`
+  dialog.showMessageBox({ type: result.ok ? 'info' : 'warning', title: '局域网配对', message: text, buttons: ['好'] }).catch(() => {})
+  if (pairingPollTimer) void remoteCall(origin, cookie, PAIRING_REQUESTS_METHOD, {})
+}
+
+/**
+ * 内核就绪后启动局域网反代。优先与内核共用动态端口（不同本地 IP 可同端口监听），
+ * 同端口被占则退到该网卡上的独立空闲端口；绝不绑定通配地址。
+ */
+async function startLanProxyForKernel({ host, kernelPort, requestedPort }) {
+  const token = kernelStartToken
+  const tryStart = (listenPort) => startLanProxy({ host, port: listenPort, upstreamPort: kernelPort })
+  let proxy
+  if (requestedPort === LAN_PORT_SAME || requestedPort === undefined || requestedPort === null || requestedPort === '') {
+    try {
+      proxy = await tryStart(kernelPort)
+    } catch (error) {
+      if (error?.code !== 'EADDRINUSE') throw error
+      const fallbackPort = await findFreePort(host)
+      proxy = await tryStart(fallbackPort)
+      logBatcher.push(`[lan] 局域网同端口被占用，改用独立端口 ${fallbackPort}`)
+    }
+  } else {
+    const explicit = Number(requestedPort)
+    if (!Number.isInteger(explicit) || explicit <= 0 || explicit > 65535) {
+      throw new Error(`lan.port 必须是 ${LAN_PORT_SAME} 或合法端口号，收到：${String(requestedPort)}`)
+    }
+    proxy = await tryStart(explicit)
+  }
+  if (token !== kernelStartToken || shuttingDown) {
+    await proxy.close()
+    return
+  }
+  lanProxy = proxy
+  // 只写地址与端口，绝不把启动 token 写进日志（红线：不打印凭据正文）。
+  logBatcher.push(`[lan] 局域网入口已启用：${proxy.url}（明文 HTTP，仅限可信局域网；在托盘「批准配对请求」核对配对码）`)
+  startPairingPolling(token)
+}
+
+/** 把干净的局域网地址复制到剪贴板（不含 token，配对由 owner 在内核批准）。 */
+async function copyLanUrlToClipboard() {
+  if (!lanProxy) return
+  const { clipboard } = await import('electron')
+  clipboard.writeText(lanProxy.url)
+  dialog.showMessageBox({
+    type: 'info',
+    title: '局域网访问地址',
+    message: `已复制：${lanProxy.url}`,
+    detail: '同一局域网的设备用浏览器打开该地址，在登录页申请配对，由本机的「设置 → 远程连接」批准后即可访问。明文 HTTP，仅限可信局域网。',
+    buttons: ['好'],
+  }).catch(() => {})
+}
+
+/** 局域网入口就绪/关闭后重建托盘菜单。 */
+function refreshTrayMenu() {
+  if (!tray) return
+  tray.setContextMenu(Menu.buildFromTemplate(makeTrayMenuTemplate()))
+}
+
+/** 托盘菜单模板（初始化与局域网入口就绪后共用，避免两处漂移）。 */
+function makeTrayMenuTemplate() {
+  return buildTrayMenuTemplate({
+    shellRoot: SHELL_ROOT,
+    accelerator: config.tray?.summonAccelerator,
+    lanUrl: lanProxy?.url ?? null,
+    pendingPairings,
+    actions: {
+      toggleWindow: () => {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) mainWindow.hide()
+        else showMainWindow()
+      },
+      checkUpdate: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) },
+      checkKernelUpdate: () => { checkKernelUpdate().catch((error) => showError(String(error?.message ?? error))) },
+      reload: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload() },
+      copyLanUrl: () => { copyLanUrlToClipboard().catch((error) => showError(String(error?.message ?? error))) },
+      approvePairing: () => { approvePairingFromTray().catch((error) => showError(String(error?.message ?? error))) },
+      quit: () => { shuttingDown = true; app.quit() },
+    },
+    onError: (message) => {
+      dialog.showMessageBox({ type: 'warning', title: '开机启动设置失败', message, buttons: ['好'] }).catch(() => {})
+    },
+  })
 }
 
 /**
@@ -1026,24 +1252,7 @@ function buildTray() {
       return
     }
     tray = new Tray(iconPath)
-    const template = buildTrayMenuTemplate({
-      shellRoot: SHELL_ROOT,
-      accelerator: config.tray?.summonAccelerator,
-      actions: {
-        toggleWindow: () => {
-          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) mainWindow.hide()
-          else showMainWindow()
-        },
-        checkUpdate: () => { checkForUpdates().catch((error) => showError(String(error?.message ?? error))) },
-        checkKernelUpdate: () => { checkKernelUpdate().catch((error) => showError(String(error?.message ?? error))) },
-        reload: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload() },
-        quit: () => { shuttingDown = true; app.quit() },
-      },
-      onError: (message) => {
-        dialog.showMessageBox({ type: 'warning', title: '开机启动设置失败', message, buttons: ['好'] }).catch(() => {})
-      },
-    })
-    const menu = Menu.buildFromTemplate(template)
+    const menu = Menu.buildFromTemplate(makeTrayMenuTemplate())
     tray.setToolTip('DeepSeek Harness 桌面版')
     tray.setContextMenu(menu)
     // Windows 常用左键单击/双击托盘图标唤回窗口；Electron 不会因设了右键菜单就自动处理左键。
@@ -1120,6 +1329,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', async () => {
   shuttingDown = true
+  await stopLanProxy()
   if (kernel) await kernel.stop()
 })
 

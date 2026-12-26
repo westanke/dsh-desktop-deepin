@@ -69,3 +69,22 @@ test('平台不支持时「开机启动」项禁用', () => {
   const item = tpl.find((i) => i.label === '开机启动')
   assert.equal(item.enabled, false)
 })
+
+test('局域网入口启用时托盘出现「复制局域网地址」且点击调用注入动作', () => {
+  let copied = 0
+  let approved = 0
+  const actions = { copyLanUrl: () => { copied++ }, approvePairing: () => { approved++ } }
+  const off = buildTrayMenuTemplate({ actions })
+  assert.equal(off.find((i) => i.label === '复制局域网地址'), undefined)
+  const on = buildTrayMenuTemplate({ actions, lanUrl: 'http://192.168.100.10:43657' })
+  const item = on.find((i) => i.label === '复制局域网地址')
+  assert.ok(item)
+  item.click()
+  assert.equal(copied, 1)
+  const approval = on.find((i) => i.label === '批准局域网配对')
+  assert.ok(approval)
+  approval.click()
+  assert.equal(approved, 1)
+  const pending = buildTrayMenuTemplate({ actions, lanUrl: 'http://192.168.100.10:43657', pendingPairings: [{ id: 'p1', code: '8hl38v56', display: '8HL3 8V56' }] })
+  assert.ok(pending.find((i) => i.label === '批准配对请求（8HL3 8V56）'))
+})

@@ -18,9 +18,10 @@
  * @param {string} options.profile - profile 名（web）
  * @param {boolean} options.noOpen
  * @param {string[]} [options.patchFiles]
+ * @param {string[]} [options.trustedHosts] - 额外可信 authority（Host/Origin 栅栏，如局域网 IP）
  * @returns {string[]}
  */
-export function buildKernelArgs({ binPath, port, profile = 'web', noOpen = true, patchFiles = [] }) {
+export function buildKernelArgs({ binPath, port, profile = 'web', noOpen = true, patchFiles = [], trustedHosts = [] }) {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new RangeError(`端口必须是有效的 TCP 端口号，收到 ${String(port)}`)
   }
@@ -34,7 +35,28 @@ export function buildKernelArgs({ binPath, port, profile = 'web', noOpen = true,
   }
   args.push('--port', String(port))
   if (noOpen) args.push('--no-open')
+  for (const authority of trustedHosts) {
+    assertTrustedAuthority(authority)
+    args.push('--trusted-host', authority)
+  }
   return args
+}
+
+/** 与内核 client-connection 一致：trustedHosts 必须是裸 host[:port]，不得带 scheme/路径/通配。 */
+function assertTrustedAuthority(entry) {
+  if (typeof entry !== 'string' || entry === '' || /\s|\/|\*/.test(entry)) {
+    throw new TypeError(`无效的 --trusted-host authority：${String(entry)}`)
+  }
+  let parsed
+  try {
+    parsed = new URL(`http://${entry}`)
+  } catch {
+    throw new TypeError(`无效的 --trusted-host authority：${String(entry)}`)
+  }
+  const canonical = parsed.port === '' ? parsed.hostname : parsed.host
+  if (canonical !== entry.toLowerCase() || parsed.hostname === '0.0.0.0' || parsed.hostname === '::') {
+    throw new TypeError(`无效的 --trusted-host authority：${String(entry)}`)
+  }
 }
 
 /**

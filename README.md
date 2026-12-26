@@ -197,6 +197,9 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 | `kernel.noOpen` | `true` 表示不让内核自开浏览器，由壳加载页面 |
 | `kernel.directoryPicker` | `auto` / `native` / `browse` |
 | `kernel.exitPolicy` | `ask-always` / `ask-if-busy` / `never` |
+| `lan.enabled` | 是否开启局域网入口，默认 `false` |
+| `lan.host` | `auto` 自动选首个私有 IPv4，或填本机具体私有 IPv4 / 唯一本地 IPv6 |
+| `lan.port` | `same` 与内核共用动态端口（被占则退到独立端口），或填固定端口号 |
 
 所有 `_comment` 开头的字段会被忽略。
 
@@ -211,12 +214,27 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 
 自动更新逻辑见 `src/update.js`（纯函数 + 注入式网络/文件，可单测），安装器选择与拉起见 `src/deb-install.js`（零 Electron 依赖、可单测），接线见 `src/main.js` 的 `checkForUpdates`。
 
+### 12.2 本地与局域网同时访问
+
+官方内核的 `--host` 只接受一个具体本机地址、拒绝通配，绑定局域网 IP 后 `127.0.0.1` 就访问不到同一内核。本壳用**反代**实现两端同时在：内核仍绑 `127.0.0.1`（桌面端协议转发、票据链路零改动），壳给内核注入 `--trusted-host <局域网IP>`，并在该具体 IP 上反向代理 HTTP 与 WebSocket 到内核，保留原始 `Host` / `Origin` 以通过内核的 Host/Origin 信任栅栏。
+
+在每用户覆盖份 `~/.config/dsh-deepin-shell/config.json`（Windows 为 `%APPDATA%\dsh-deepin-shell\config.json`）里开启：
+
+```json
+{ "lan": { "enabled": true, "host": "auto", "port": "same" } }
+```
+
+重启壳后，本机照旧可用，局域网设备连同一 Wi-Fi 打开托盘「复制局域网地址」给出的地址（不含 token），在登录页申请配对。由于内核网页在 `dshDesktop` 环境下隐藏了「设置 → 远程连接」和配对批准弹窗，本壳改由托盘提供「批准配对请求（配对码）」：收到请求会弹系统通知，点开后核对两端配对码一致再「允许 / 拒绝」（以 owner cookie 调内核 `remoteConnection/pairingRequests` 与 `decidePairing`）。内核日志只写地址与端口，不写 token。
+
+**安全边界**：只绑单个具体私有地址，不绑 `0.0.0.0`；明文 HTTP，且登录后是 owner 全权限，仅限可信局域网，不要把端口映射到公网。关闭 `lan.enabled` 即完全回到本地回环。
+
 ## 13. 源码结构
 
 | 路径 | 职责 |
 | --- | --- |
 | `src/main.js` | 主进程编排；唯一依赖 Electron 的模块 |
 | `src/config.js` | 配置读取、注释剥离、浅合并、`~` 展开 |
+| `src/lan-proxy.js` | 局域网地址探测、单地址 HTTP/WS 反向代理 |
 | `src/platform.js` | 时区 / 终端 / 目录选择器适配 |
 | `src/update.js` | 三平台版本查询、deb 下载、升级提示文案 |
 | `src/deb-install.js` | Linux 升级落地：图形包安装器选择、拉起、版本比对 |
