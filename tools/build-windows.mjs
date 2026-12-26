@@ -82,6 +82,7 @@ for (const arch of ARCHS) {
   // shell 脚本必须 LF，否则 bash 报 `\r: command not found`。
   // 仓库里已有 .gitattributes 兜底，但构建产物不依赖检出方式——
   // 打包前统一改写，保证任何机器上打出的安装包内容一致。
+  // normalizeLineEndings 会重写 tools/*.ps1 的字节，放进 staging 再归一化，避免污染源目录。
   normalizeLineEndings(staging)
   // 固定架构标记：bootstrap.ps1 优先读它，避免 WoW64 下自动检测选错架构。
   const { writeFileSync } = await import('node:fs')

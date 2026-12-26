@@ -22,6 +22,9 @@ function Log($m) { $line = "[plugins] $m"; Write-Host $line; Add-Content -Path $
 
 # 默认插件清单（npm 真实包名）。dsh-connect-workbuddy 把本机 WorkBuddy 模型接入 DSH。
 $Packages = @('@xmanrui/dsh-im', 'dsh-remote-bridge', 'dsh-armory', 'dshmarket', 'dsh-connect-workbuddy')
+$PackagesMarker = ([BitConverter]::ToString(
+  [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($Packages -join '|'))
+) -replace '-', '').Substring(0, 12)
 
 # ── 找私有 node 与 DSH 内核入口 bin.js ──────────────────────────────────
 # node 按版本号倒序（v24 > v9），字典序会把 v9 排在 v24 前面。
@@ -51,6 +54,7 @@ Log "内核入口：$KernelBin"
 # ── 标记快路径（对齐 Linux 版 install-plugins.sh）──────────────────────
 # 壳每次启动都会调本脚本。正常启动且标记版本 == 当前内核版本时零开销返回，
 # 不必每次都跑 plugin add（那会弹可见窗口、阻塞启动十几秒）。首次/内核升级才查漏。
+# 标记额外带上默认插件清单的哈希：壳升级新增默认插件时即使内核版本未变，也会重新查漏。
 $MarkerFile = Join-Path $LocalAppData 'dsh-deepin-shell\.plugins-ok'
 # 版本标记取内核版本：内核随壳自举固定，profile 变化不影响标记语义。
 $KernelVersion = ''
@@ -60,7 +64,8 @@ try {
 } catch {}
 $MarkerVersion = ''
 if (Test-Path $MarkerFile) { $MarkerVersion = (Get-Content $MarkerFile -TotalCount 1 -ErrorAction SilentlyContinue).Trim() }
-if ($KernelVersion -and $MarkerVersion -eq $KernelVersion) {
+$MarkerExpected = "$KernelVersion|$PackagesMarker"
+if ($KernelVersion -and $MarkerVersion -eq $MarkerExpected) {
   Log "标记版本 $MarkerVersion 与当前内核一致，插件已齐，跳过检查"
   exit 0
 }
@@ -116,8 +121,8 @@ foreach ($pkg in $Packages) {
 }
 Remove-Item Env:\npm_config_registry -ErrorAction SilentlyContinue
 if ($fail -eq 0) {
-  if ($KernelVersion) { Set-Content -Path $MarkerFile -Value $KernelVersion -Encoding ASCII -ErrorAction SilentlyContinue }
-  Log "插件补齐完成（标记版本 $KernelVersion）"
+  if ($KernelVersion) { Set-Content -Path $MarkerFile -Value $MarkerExpected -Encoding ASCII -ErrorAction SilentlyContinue }
+  Log "插件补齐完成（标记 $MarkerExpected）"
 } else {
   Log "$fail 个插件失败，下次启动会重试（未写标记）"
 }

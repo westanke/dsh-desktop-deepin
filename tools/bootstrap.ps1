@@ -295,29 +295,47 @@ if (Test-Path $DshCmd) {
 # ── 写回用户配置 ────────────────────────────────────────────────────────
 function Write-Config {
   New-Item -ItemType Directory -Force -Path $UserConfigDir | Out-Null
-  # PS5.1 的 Get-Content 默认按系统 ANSI(GBK) 解码；读 UTF-8 中文 config.json 会把
-  # _comment 里的中文变乱码，ConvertFrom-Json 报「传入的对象无效」。必须显式 UTF8。
-  # 解析失败一律降级为空/全局配置，绝不让它中断自举（否则 launcher 拿不到路径）。
-  $cfg = $null
+  # 用户覆盖份在 config.js 中是**顶层段整体覆盖**：若写入完整 config，
+  # 会把新版全局 config.json 的 updates（Gitee 优先 / providerOwners）、
+  # lan、tray 等新默认全部锁死在旧值。这里只写 launcher 三个探测到的绝对路径，
+  # 且只在路径变化时改写，避免每次启动/升级覆盖用户对该段的其它设置。
+  $desired = [ordered]@{}
+  if ($ElectronBin) { $desired.electron = $ElectronBin }
+  if ($NodeBinDir)  { $desired.nodeBinDir = $NodeBinDir }
+  if ($DshBin)      { $desired.systemDsh = $DshBin }
+  $existing = [ordered]@{}
   if (Test-Path $UserConfig) {
-    Copy-Item -Force $UserConfig "$UserConfig.bak-bootstrap" -ErrorAction SilentlyContinue
-    try { $cfg = Get-Content $UserConfig -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cfg = $null }
+    try {
+      $raw = Get-Content $UserConfig -Raw -Encoding UTF8
+      if ($raw) {
+        $parsed = $raw | ConvertFrom-Json
+        if ($parsed -and $parsed.launcher) {
+          foreach ($prop in $parsed.launcher.PSObject.Properties) {
+            if (-not $prop.Name.StartsWith('_comment') -and $null -ne $prop.Value) {
+              $existing[$prop.Name] = [string]$prop.Value
+            }
+          }
+        }
+      }
+    } catch {
+      Copy-Item -Force $UserConfig "$UserConfig.bak-bootstrap" -ErrorAction SilentlyContinue
+    }
   }
-  if ($null -eq $cfg -and (Test-Path $GlobalConfig)) {
-    try { $cfg = Get-Content $GlobalConfig -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $cfg = $null }
+  $unchanged = ($existing.Count -eq $desired.Count)
+  if ($unchanged) {
+    foreach ($k in $desired.Keys) {
+      if (-not $existing.Contains($k) -or $existing[$k] -ne $desired[$k]) { $unchanged = $false; break }
+    }
   }
-  if ($null -eq $cfg) { $cfg = [PSCustomObject]@{} }
-  # 必须是 PSCustomObject 而非 Hashtable @{}：ConvertTo-Json 对 IDictionary 只序列化
-  # 字典键，Add-Member 加的 ETS note property（electron/nodeBinDir/systemDsh）会全丢。
-  if (-not $cfg.launcher) { $cfg | Add-Member -NotePropertyName launcher -NotePropertyValue ([PSCustomObject]@{}) }
-  if ($ElectronBin) { $cfg.launcher | Add-Member -Force -NotePropertyName electron -NotePropertyValue $ElectronBin }
-  if ($NodeBinDir) { $cfg.launcher | Add-Member -Force -NotePropertyName nodeBinDir -NotePropertyValue $NodeBinDir }
-  if ($DshBin) { $cfg.launcher | Add-Member -Force -NotePropertyName systemDsh -NotePropertyValue $DshBin }
+  if ($unchanged) {
+    Log "用户配置 launcher 运行时路径未变化，跳过回写：$UserConfig"
+    return
+  }
+  $out = [PSCustomObject]@{ launcher = [PSCustomObject]$desired }
   # PS5.1 的 `Set-Content -Encoding UTF8` 会写 BOM（EF BB BF），Node 侧 JSON.parse
   # 读到 BOM 首字符会抛异常。用 .NET 的 UTF8Encoding($false) 写**无 BOM** 的 UTF-8。
-  $json = $cfg | ConvertTo-Json -Depth 20
-  [IO.File]::WriteAllText($UserConfig, $json, (New-Object Text.UTF8Encoding($false)))
-  Log "已写回用户配置：$UserConfig"
+  [IO.File]::WriteAllText($UserConfig, ($out | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+  Log "已写回用户配置（仅 launcher 段）：$UserConfig"
 }
 Write-Config
 

@@ -1294,10 +1294,13 @@ function wireIpc() {
   })
 
   // 桌面 onboarding 只问“有没有密钥”，这里不读取值；用内核 home 下凭据文件是否存在近似判断。
+  // 实际内核把凭据写在 ~/.dsh/.credentials.yaml（Windows 同样），不能只认旧的
+  // credentials.json / auth.json，否则已登录用户仍被 onboarding 挡住。
   ipcMain.handle('shell:has-api-key', () => {
     try {
       const home = config.kernel?.homeSubdir ?? join(homedir(), '.dsh')
-      return existsSync(join(home, 'credentials.json')) || existsSync(join(home, 'auth.json'))
+      return ['credentials.json', 'auth.json', '.credentials.yaml', 'credentials.yaml']
+        .some((name) => existsSync(join(home, name)))
     } catch {
       return false
     }

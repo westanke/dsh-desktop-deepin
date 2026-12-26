@@ -1,6 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 import {
   isWindows, pathDelimiter, exeSuffix, userConfigPath, userDataDir, runtimeDir,
   resolveTimezone,
@@ -109,13 +113,14 @@ test('bootstrap.ps1：UTF-8 BOM + Find-Exe 递归兜底（不再 Move-Item 展�
   assert.match(ps1, /node-\$NODE_WANT-win-\$TargetArch/)
 })
 
-test('bootstrap.ps1：读 config.json 显式 UTF8 + 解析失败降级（issue 截图 ConvertFrom-Json 乱码）', () => {
+test('bootstrap.ps1：读 config.json 显式 UTF8 + 解析失败降级（IL67MT 后仅写 launcher 段）', () => {
   const ps1 = readFileSync(new URL('../tools/bootstrap.ps1', import.meta.url)).toString('utf8')
   // PS5.1 默认 ANSI(GBK) 解码会把 UTF-8 中文注释读乱，ConvertFrom-Json 报「传入的对象无效」。
   assert.match(ps1, /Get-Content \$UserConfig -Raw -Encoding UTF8/, '用户配置必须按 UTF8 读')
-  assert.match(ps1, /Get-Content \$GlobalConfig -Raw -Encoding UTF8/, '全局配置必须按 UTF8 读')
-  // 解析失败要降级成空配置，不能中断自举（否则 launcher 拿不到 node/electron/dsh 路径）。
-  assert.match(ps1, /if \(\$null -eq \$cfg\) \{ \$cfg = \[PSCustomObject\]@\{\} \}/, '解析失败应降级为空配置')
+  // 全局配置不再被复制进用户覆盖份（IL67MT），否则会锁死 updates/lan 新默认值。
+  assert.doesNotMatch(ps1, /Get-Content \$GlobalConfig -Raw -Encoding UTF8/)
+  // 解析失败要备份并降级成空 launcher 路径表，不能中断自举。
+  assert.match(ps1, /Copy-Item -Force \$UserConfig "\$UserConfig\.bak-bootstrap"/)
 })
 
 // ── 启动链路审查回归（高-1 / 中-3）──────────────────────────────────────
@@ -248,4 +253,44 @@ test('续二问题四：main.js 关窗隐藏到托盘 + showMainWindow + 托盘�
   assert.ok(m.includes("win.on('close', (event) =>"), '关窗拦截')
   assert.ok(m.includes('event.preventDefault()') && m.includes('win.hide()'), '关窗改隐藏')
   assert.ok(m.includes('if (!shuttingDown)'), '真正退出时放行关闭')
+})
+
+// Gitee issue #IL67MT：Windows v1.4.4 新功能缺失修复的回归守卫
+test('IL67MT：PS1 脚本保持 UTF-8 BOM（PS5.1 中文注释解析）', () => {
+  for (const name of ['bootstrap.ps1', 'install-plugins.ps1', 'set-shortcut-appid.ps1']) {
+    const buf = readFileSync(join(ROOT, 'tools', name))
+    assert.deepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${name} 必须带 UTF-8 BOM`)
+  }
+})
+
+test('IL67MT：installer.nsi 逗号数组传 -Shortcut，set-shortcut-appid.ps1 有二进制兜底', () => {
+  const nsi = read('../tools/installer.nsi')
+  const line = nsi.split('\n').find((l) => l.includes('set-shortcut-appid.ps1'))
+  assert.ok(line && (line.match(/-Shortcut/g) || []).length === 1, '不能重复传 -Shortcut 命名参数')
+  assert.ok(line.includes('.lnk","'), '多个快捷方式用逗号数组一次传入')
+  const ps1 = read('../tools/set-shortcut-appid.ps1')
+  assert.ok(ps1.includes('function New-PropertyStoreBlock'))
+  assert.ok(ps1.includes('Set-AppIdViaBinary'))
+  assert.ok(ps1.includes('0xA0000009') || ps1.includes('[byte]160'))
+})
+
+test('IL67MT：bootstrap Write-Config 只写 launcher 段，不覆盖全局 updates/lan', () => {
+  const bs = read('../tools/bootstrap.ps1')
+  const fn = bs.slice(bs.indexOf('function Write-Config'), bs.indexOf('Write-Config', bs.indexOf('function Write-Config') + 20))
+  assert.ok(fn.includes('$desired = [ordered]@{}'))
+  assert.ok(fn.includes('跳过回写'), '路径未变化时不回写')
+  assert.ok(!fn.includes('ConvertFrom-Json } catch { $cfg = $null }'), '不再读入整份旧用户配置')
+})
+
+test('IL67MT：install-plugins.ps1 标记带默认插件清单哈希', () => {
+  const ip = read('../tools/install-plugins.ps1')
+  assert.ok(ip.includes('$PackagesMarker'))
+  assert.ok(ip.includes('$MarkerExpected = "$KernelVersion|$PackagesMarker"'))
+  assert.ok(ip.includes('Set-Content -Path $MarkerFile -Value $MarkerExpected'))
+})
+
+test('IL67MT：默认开启局域网入口且 onboarding 认 .credentials.yaml', () => {
+  const cfg = JSON.parse(readFileSync(join(ROOT, 'config.json'), 'utf8'))
+  assert.equal(cfg.lan.enabled, true)
+  assert.ok(read('../src/main.js').includes("'.credentials.yaml'"))
 })

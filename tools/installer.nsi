@@ -58,7 +58,8 @@ Section "Install (required)" SEC_MAIN
   ; 任务栏图标归属（IL5VP5）：给主快捷方式写 System.AppUserModel.ID，
   ; 与 src/main.js 的 app.setAppUserModelId('${APP_ID}') 一致，
   ; 这样任务栏按钮使用 app.ico 而不是通用的 Electron/WScript 图标。
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\tools\set-shortcut-appid.ps1" -AppId "${APP_ID}" -Shortcut "$DESKTOP\${APP_NAME}.lnk" -Shortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"'
+  ; 注意：PowerShell 的 [string[]] 参数不能重复传 -Shortcut，必须逗号数组。
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\tools\set-shortcut-appid.ps1" -AppId "${APP_ID}" -Shortcut "$DESKTOP\${APP_NAME}.lnk","$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"'
   Pop $0
 
   ; 安装末尾后台预下载运行时（国内源、静默、失败不阻断启动）。
