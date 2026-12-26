@@ -21,6 +21,7 @@
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { pruneReleaseDir } from './prune-release.mjs'
 
 const platform = (process.env.PLATFORM || 'gitee').toLowerCase()
 const token = process.env.TOKEN || ''
@@ -168,3 +169,7 @@ for (const f of assets) {
 }
 const server = isGitee ? 'https://gitee.com' : platform === 'github' ? 'https://github.com' : 'https://atomgit.com'
 console.log(`✅ ${platform} Release 完成：${server}/${owner}/${repo}/releases/tag/${tag}`)
+
+// 发版流程最后一步：本地 release/ 只保留最新 3 个版本组（幂等，可重复执行）。
+const pruned = pruneReleaseDir(releaseDir, { keep: 3 })
+console.log(`本地 release/ 清理完成：保留 ${pruned.keepVersions.join('、') || '(无)'}，删除 ${pruned.removed.length} 个老版本文件`)

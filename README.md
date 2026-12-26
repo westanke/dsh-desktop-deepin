@@ -211,6 +211,7 @@ deb 安装完成后从应用菜单启动；首次双击若被问「是否信任�
 - **旧桌面能平滑升级到新版**：装了旧包的用户直接 `sudo apt install ./dsh-deepin-shell_<版本>_amd64.deb`，apt 会把旧包当作被替换，会话、配置与凭据（`~/.dsh`、`~/.dsh-desktop`）保留。
 - **自动更新（检查 + 下载 + 拉起安装器）**：应用菜单和托盘都有「检查更新」，按 `config.json` 的 `updates.providers`（国内优先 Gitee → GitHub → AtomGit）依次查这三个仓库的 Release；发现比当前新的版本就下载 deb 到 `~/.dsh-desktop/updates/`，然后**直接拉起系统图形包安装器**（Deepin/UOS 的「软件包安装器」`deepin-deb-installer`、Debian/Ubuntu 的 `gdebi`），等价于用户自己双击那个 deb 文件：密码在系统授权弹窗里输入，不用开终端敲命令。系统里没有图形安装器时退到 `pkexec`（同样是 polkit 弹密码框），再不行才把 `sudo apt install "<绝对路径>"` 复制到剪贴板。装完壳会盯着系统里的包版本，装好直接问要不要重启。Linux deb 形态下这是最稳的升级方式，不做 electron-updater 的原地覆盖。
 - `updates.enabled` 只管**自动更新**；手动点「检查更新」永远可用，不受它影响。旧版用户覆盖份里残留的 `enabled:false`、单数 `provider`、误写的仓库名 `dsh-deepin-shell` 都会在读取时被自动补齐/纠偏，不会让更新检查永久失效或 404。
+- 本地 `release/` 产物滚动保留**最新 3 个版本组**：`tools/publish-release.mjs` 上传完三平台资产后自动调用 `node tools/prune-release.mjs`；也可手工执行（加 `--dry-run` 先看将删哪些文件）。同版本的预发布测试包（如 `1.4.3~lan2`）与原版归同一组，只删能解析出版本号的普通文件。
 
 自动更新逻辑见 `src/update.js`（纯函数 + 注入式网络/文件，可单测），安装器选择与拉起见 `src/deb-install.js`（零 Electron 依赖、可单测），接线见 `src/main.js` 的 `checkForUpdates`。
 

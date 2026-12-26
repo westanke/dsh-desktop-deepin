@@ -18,6 +18,7 @@ node tools/launch.js                  # 启动壳（需要本机已就绪运行�
 bash tools/build-deb.sh [arch] [ver]  # 构建 deb，arch 默认 amd64，ver 默认读 package.json
 node tools/build-windows.mjs [x64|arm64]     # 构建 NSIS exe（需 .scratch/nsis-pkg 里的 makensis）
 node tools/publish-release.mjs        # 发版（需 PLATFORM/TOKEN/TAG 环境变量，见文件头）
+node tools/prune-release.mjs [--keep 3] [--dry-run]  # 清理 release/ 老版本，只留最新 3 个版本
 ```
 
 ## 目录地图
@@ -52,4 +53,5 @@ node tools/publish-release.mjs        # 发版（需 PLATFORM/TOKEN/TAG 环境�
 - 涉及启动/界面/安装：补真实入口验证（e2e / smoke 探针或真机），并标注验证边界；
   构建通过不等于功能通过，截图不等于交互通过。
 - 发版：三平台 Release 各含 deb ×2 + exe ×2，按 release id 直查核对，如实标注未真机验证项。
+  `publish-release.mjs` 上传完成后自动跑 `prune-release.mjs` 清理本地 `release/` 老版本（最新 3 个版本组）。
 - 调查报告放入 `investigations/`，不写入 git 跟踪范围。
